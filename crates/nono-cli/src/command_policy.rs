@@ -5948,7 +5948,8 @@ mod tests {
                 .errors
                 .iter()
                 .any(|f| f.code == "invalid_intercept_matcher"
-                    && f.message.contains("starts_with cannot contain an empty string")),
+                    && f.message
+                        .contains("starts_with cannot contain an empty string")),
             "expected starts_with validation: {:?}",
             report.errors
         );
