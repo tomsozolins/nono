@@ -314,11 +314,21 @@ impl ApprovalBackend for NamedTerminalApproval {
         request: &ApprovalRequest,
         deadline: Instant,
     ) -> Result<ApprovalDecision> {
-        TerminalApproval.request_approval_with_timeout(request, self.timeout, Some(deadline), self.session_choices)
+        TerminalApproval.request_approval_with_timeout(
+            request,
+            self.timeout,
+            Some(deadline),
+            self.session_choices,
+        )
     }
 
     fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision> {
-        TerminalApproval.request_approval_with_timeout(request, self.timeout, None, self.session_choices)
+        TerminalApproval.request_approval_with_timeout(
+            request,
+            self.timeout,
+            None,
+            self.session_choices,
+        )
     }
 
     fn backend_name(&self) -> &str {
