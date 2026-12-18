@@ -667,7 +667,15 @@ fn test_schema_command_policies_match_tool_sandbox_guide_shape() {
     assert_schema_properties(
         &schema,
         "ApprovalBackendConfig",
-        &["auth", "backends", "mode", "timeout_secs", "type", "url"],
+        &[
+            "auth",
+            "backends",
+            "mode",
+            "session_choices",
+            "timeout_secs",
+            "type",
+            "url",
+        ],
     );
     assert_schema_properties(
         &schema,
@@ -1206,6 +1214,24 @@ fn test_schema_linux_isolate_config_matches_rust_model() {
         "LinuxIsolateConfig",
         &["network", "loopback", "ipc", "uts", "mounts", "extra_masks"],
     );
+}
+
+#[test]
+fn test_schema_validates_terminal_backend_session_choices() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let backend = json!({ "terminal": { "type": "terminal", "session_choices": false } });
+    let profile = json!({
+        "security": { "approval_backends": backend, "approval_defaults": { "backend": "terminal" } },
+        "command_policies": { "approval_backends": backend, "approval_defaults": { "backend": "terminal" } }
+    });
+    validator
+        .validate(&profile)
+        .unwrap_or_else(|e| panic!("session_choices should validate: {e}"));
+    let not_bool = json!({
+        "security": { "approval_backends": { "terminal": { "type": "terminal", "session_choices": "no" } } }
+    });
+    assert!(validator.validate(&not_bool).is_err());
 }
 
 #[test]

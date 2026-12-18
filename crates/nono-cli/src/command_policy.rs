@@ -376,6 +376,8 @@ pub struct ApprovalBackendConfig {
     pub timeout_secs: Option<u64>,
     /// Terminal only: offer "always (this session)" answers for network, unix socket and
     /// endpoint prompts. Default true. With false, every prompt asks a one-shot [y/N].
+    /// It covers only the prompts this backend answers; set it in `security`, `network`
+    /// and `command_policies` backends to cover all prompts.
     #[serde(default)]
     pub session_choices: Option<bool>,
     #[serde(default)]
