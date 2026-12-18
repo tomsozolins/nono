@@ -2810,7 +2810,9 @@ fn validate_credential(
                 "invalid_credential",
                 format!("proxy credential '{name}' cannot use upgrades with aws_auth"),
             );
-        } else if let Err(err) = nono_proxy::config::CompiledUpgradeRules::compile(&credential.upgrades) {
+        } else if let Err(err) =
+            nono_proxy::config::CompiledUpgradeRules::compile(&credential.upgrades)
+        {
             report.error(
                 "invalid_credential",
                 format!("proxy credential '{name}' upgrades: {err}"),
