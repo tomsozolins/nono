@@ -13,6 +13,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  # The handoff tests compare code-signing hashes; arm64 links are ad-hoc signed, Intel ones not by default.
+  CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: -C link-arg=-Wl,-adhoc_codesign
 
 jobs:
   test:
