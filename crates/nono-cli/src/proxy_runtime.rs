@@ -2959,8 +2959,14 @@ fn reject_command_access_to_capture_hosts(
     scope: &str,
 ) -> Result<()> {
     let network = sandbox.network.as_ref();
-    let filter =
-        network.map(|network| nono_proxy::filter::ProxyFilter::new_strict(&network.allow_domain));
+    let filter = network.map(|network| {
+        let hosts: Vec<String> = network
+            .allow_domain
+            .iter()
+            .map(|entry| entry.domain().to_string())
+            .collect();
+        nono_proxy::filter::ProxyFilter::new_strict(&hosts)
+    });
     let loopback_ranges: Vec<(u16, u16)> = network
         .map(|network| {
             network
@@ -6978,7 +6984,18 @@ mod tests {
             ..CommandSandboxConfig::default()
         };
         let domains = |hosts: &[&str]| CommandNetworkConfig {
-            allow_domain: hosts.iter().map(|host| host.to_string()).collect(),
+            allow_domain: hosts
+                .iter()
+                .map(|host| crate::profile::AllowDomainEntry::Plain(host.to_string()))
+                .collect(),
+            ..CommandNetworkConfig::default()
+        };
+        let policed = |host: &str| CommandNetworkConfig {
+            allow_domain: vec![crate::profile::AllowDomainEntry::WithEndpoints {
+                domain: host.to_string(),
+                endpoints: Vec::new(),
+                endpoint_policy: Some(crate::profile::AllowDomainEndpointPolicy::default()),
+            }],
             ..CommandNetworkConfig::default()
         };
         for narrow_network in [true, false] {
@@ -7019,6 +7036,7 @@ mod tests {
                 direct,
                 check(domains(&["*"]), &[]),
                 check(domains(&["auth.openai.com"]), &[]),
+                check(policed("auth.openai.com"), &[]),
                 check(domains(&["*.openai.com"]), &[]),
                 check(
                     CommandNetworkConfig {
