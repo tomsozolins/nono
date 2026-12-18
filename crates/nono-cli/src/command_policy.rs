@@ -1034,6 +1034,9 @@ pub struct ArgvMatcherConfig {
     pub prefix: Option<Vec<String>>,
     #[serde(default)]
     pub contains: Option<Vec<String>>,
+    /// Adjacent argv tokens anywhere, each of which starts with the matching string.
+    #[serde(default)]
+    pub starts_with: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2512,7 +2515,8 @@ fn validate_argv_matcher(
 ) {
     let matcher_count = usize::from(argv.exact.is_some())
         + usize::from(argv.prefix.is_some())
-        + usize::from(argv.contains.is_some());
+        + usize::from(argv.contains.is_some())
+        + usize::from(argv.starts_with.is_some());
     if matcher_count != 1 {
         report.error(
             code,
@@ -2524,11 +2528,23 @@ fn validate_argv_matcher(
         .iter()
         .chain(argv.prefix.iter())
         .chain(argv.contains.iter())
+        .chain(argv.starts_with.iter())
         .flat_map(|values| values.iter())
     {
         if value.contains('\0') {
             report.error(code, format!("{label} argv matcher contains NUL"));
         }
+    }
+    if argv
+        .starts_with
+        .iter()
+        .flat_map(|values| values.iter())
+        .any(String::is_empty)
+    {
+        report.error(
+            code,
+            format!("{label} argv starts_with cannot contain an empty string"),
+        );
     }
     if reject_empty_matcher {
         for values in argv
@@ -2536,6 +2552,7 @@ fn validate_argv_matcher(
             .iter()
             .chain(argv.prefix.iter())
             .chain(argv.contains.iter())
+            .chain(argv.starts_with.iter())
         {
             if values.is_empty() {
                 report.error(code, format!("{label} argv matcher cannot be empty"));
@@ -5786,6 +5803,7 @@ mod tests {
                 args: None,
                 match_config: Some(InterceptRuleMatchConfig {
                     argv: Some(ArgvMatcherConfig {
+                        starts_with: None,
                         exact: None,
                         prefix: None,
                         contains: Some(vec!["push".to_string(), "--force".to_string()]),
@@ -5824,6 +5842,7 @@ mod tests {
                 args: Some(vec!["push".to_string()]),
                 match_config: Some(InterceptRuleMatchConfig {
                     argv: Some(ArgvMatcherConfig {
+                        starts_with: None,
                         exact: None,
                         prefix: Some(vec!["push".to_string()]),
                         contains: None,
@@ -5902,6 +5921,41 @@ mod tests {
     }
 
     #[test]
+    fn validate_argv_starts_with_rejects_empty_string() {
+        let mut config = active_git_config();
+        if let Some(git) = config.commands.get_mut("git") {
+            git.intercept = vec![InterceptRuleConfig {
+                args: None,
+                match_config: Some(InterceptRuleMatchConfig {
+                    argv: Some(ArgvMatcherConfig {
+                        starts_with: Some(vec!["push".to_string(), String::new()]),
+                        exact: None,
+                        prefix: None,
+                        contains: None,
+                    }),
+                    env: BTreeMap::new(),
+                }),
+                action: InterceptActionConfig::Passthrough,
+                sandbox: None,
+            }];
+        }
+
+        let report =
+            validate_command_policies(Some(&config), CommandPolicyValidationScope::Resolved);
+
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|f| f.code == "invalid_intercept_matcher"
+                    && f.message
+                        .contains("starts_with cannot contain an empty string")),
+            "expected starts_with validation: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
     fn validate_intercept_reuses_argv_and_env_matcher_validation() {
         let mut config = active_git_config();
         if let Some(git) = config.commands.get_mut("git") {
@@ -5909,6 +5963,7 @@ mod tests {
                 args: None,
                 match_config: Some(InterceptRuleMatchConfig {
                     argv: Some(ArgvMatcherConfig {
+                        starts_with: None,
                         exact: Some(vec!["push".to_string()]),
                         prefix: Some(vec!["push".to_string()]),
                         contains: None,
@@ -5962,16 +6017,19 @@ mod tests {
     fn validate_intercept_rejects_empty_argv_matcher() {
         for argv in [
             ArgvMatcherConfig {
+                starts_with: None,
                 exact: Some(Vec::new()),
                 prefix: None,
                 contains: None,
             },
             ArgvMatcherConfig {
+                starts_with: None,
                 exact: None,
                 prefix: Some(Vec::new()),
                 contains: None,
             },
             ArgvMatcherConfig {
+                starts_with: None,
                 exact: None,
                 prefix: None,
                 contains: Some(Vec::new()),
@@ -6009,16 +6067,19 @@ mod tests {
     fn validate_invocation_allows_empty_argv_matcher_for_compatibility() {
         for argv in [
             ArgvMatcherConfig {
+                starts_with: None,
                 exact: Some(Vec::new()),
                 prefix: None,
                 contains: None,
             },
             ArgvMatcherConfig {
+                starts_with: None,
                 exact: None,
                 prefix: Some(Vec::new()),
                 contains: None,
             },
             ArgvMatcherConfig {
+                starts_with: None,
                 exact: None,
                 prefix: None,
                 contains: Some(Vec::new()),
@@ -6128,6 +6189,7 @@ mod tests {
             args: None,
             match_config: Some(InterceptRuleMatchConfig {
                 argv: Some(ArgvMatcherConfig {
+                    starts_with: None,
                     exact: None,
                     prefix: Some(vec!["push".to_string()]),
                     contains: None,
@@ -6756,6 +6818,7 @@ mod tests {
                     invocation_policy: Some(InvocationPolicyConfig {
                         approve: vec![InvocationRuleConfig {
                             argv: Some(ArgvMatcherConfig {
+                                starts_with: None,
                                 prefix: Some(vec!["issue".to_string(), "comment".to_string()]),
                                 exact: None,
                                 contains: None,
