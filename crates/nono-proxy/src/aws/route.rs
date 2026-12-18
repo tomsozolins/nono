@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use aws_credential_types::provider::SharedCredentialsProvider;
+use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use tracing::debug;
 
 use super::endpoints::{AwsUpstreamPattern, SigningRegion};
@@ -401,11 +401,140 @@ async fn new_named_profile_provider(profile: &str) -> Result<SharedCredentialsPr
     let conf = aws_config::provider_config::ProviderConfig::without_region()
         .with_region(region)
         .with_behavior_version(Some(aws_config::BehaviorVersion::latest()));
-    let provider = aws_config::profile::ProfileFileCredentialsProvider::builder()
-        .configure(&conf)
-        .profile_name(profile)
-        .build();
-    Ok(SharedCredentialsProvider::new(provider))
+    Ok(SharedCredentialsProvider::new(
+        ReloadingProfileProvider::new(profile, conf, profile_files, Some(profiles)),
+    ))
+}
+
+/// A profile provider that is built again when it fails to load credentials
+/// and the shared config files changed since it was built.
+///
+/// `ProfileFileCredentialsProvider` parses the files once and keeps the
+/// provider chain it built, so a profile refreshed on disk (for example new
+/// SAML session keys under an assumed role) is not read until the proxy
+/// restarts. While the files stay the same, a failure is returned as is:
+/// expired credentials cost one upstream call per request, as before.
+struct ReloadingProfileProvider {
+    profile: String,
+    conf: aws_config::provider_config::ProviderConfig,
+    profile_files: aws_runtime::env_config::file::EnvConfigFiles,
+    current: std::sync::Mutex<BuiltProvider>,
+}
+
+/// A provider and the parsed files it was built from (`None` if they did not load).
+struct BuiltProvider {
+    provider: SharedCredentialsProvider,
+    files: Option<aws_config::profile::ProfileSet>,
+}
+
+impl ReloadingProfileProvider {
+    fn new(
+        profile: &str,
+        conf: aws_config::provider_config::ProviderConfig,
+        profile_files: aws_runtime::env_config::file::EnvConfigFiles,
+        files: Option<aws_config::profile::ProfileSet>,
+    ) -> Self {
+        let provider = Self::build(profile, &conf, &profile_files);
+        Self {
+            profile: profile.to_string(),
+            conf,
+            profile_files,
+            current: std::sync::Mutex::new(BuiltProvider { provider, files }),
+        }
+    }
+
+    async fn read_files(&self) -> Option<aws_config::profile::ProfileSet> {
+        aws_config::profile::load(
+            &aws_types::os_shim_internal::Fs::real(),
+            &aws_types::os_shim_internal::Env::real(),
+            &self.profile_files,
+            None,
+        )
+        .await
+        .ok()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BuiltProvider> {
+        self.current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn build(
+        profile: &str,
+        conf: &aws_config::provider_config::ProviderConfig,
+        profile_files: &aws_runtime::env_config::file::EnvConfigFiles,
+    ) -> SharedCredentialsProvider {
+        SharedCredentialsProvider::new(
+            aws_config::profile::ProfileFileCredentialsProvider::builder()
+                .configure(conf)
+                .profile_name(profile)
+                .profile_files(profile_files.clone())
+                .build(),
+        )
+    }
+
+    async fn load(&self) -> aws_credential_types::provider::Result {
+        let provider = self.lock().provider.clone();
+        let err = match provider.provide_credentials().await {
+            Ok(credentials) => return Ok(credentials),
+            Err(err) => err,
+        };
+        let files = self.read_files().await;
+        let fresh = {
+            let mut current = self.lock();
+            if current.files == files {
+                tracing::warn!(
+                    "aws::route: credentials for profile={} failed to load, AWS shared config files unchanged: {}",
+                    self.profile,
+                    error_chain(&err)
+                );
+                return Err(err);
+            }
+            tracing::warn!(
+                "aws::route: credentials for profile={} failed to load, AWS shared config files changed, building the provider again: {}",
+                self.profile,
+                error_chain(&err)
+            );
+            let provider = Self::build(&self.profile, &self.conf, &self.profile_files);
+            *current = BuiltProvider {
+                provider: provider.clone(),
+                files,
+            };
+            provider
+        };
+        fresh.provide_credentials().await
+    }
+}
+
+impl std::fmt::Debug for ReloadingProfileProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadingProfileProvider")
+            .field("profile", &self.profile)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProvideCredentials for ReloadingProfileProvider {
+    fn provide_credentials<'a>(&'a self) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+    where
+        Self: 'a,
+    {
+        aws_credential_types::provider::future::ProvideCredentials::new(self.load())
+    }
+}
+
+/// The error and all its sources. The `Display` of a credentials error alone
+/// hides the cause, for example an expired token.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -472,6 +601,44 @@ mod tests {
             .unwrap()
             .access_key_id()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn named_profile_provider_reloads_files_after_failure() {
+        use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials");
+        std::fs::write(&path, "[dev-ro]\nregion = us-east-1\n").unwrap();
+        let files = EnvConfigFiles::builder()
+            .include_default_config_file(false)
+            .include_default_credentials_file(false)
+            .with_file(EnvConfigFileKind::Credentials, &path)
+            .build();
+        let conf = aws_config::provider_config::ProviderConfig::without_region()
+            .with_region(Some(aws_types::region::Region::new("us-east-1")))
+            .with_behavior_version(Some(aws_config::BehaviorVersion::latest()));
+        let parsed = aws_config::profile::load(
+            &aws_types::os_shim_internal::Fs::real(),
+            &aws_types::os_shim_internal::Env::real(),
+            &files,
+            None,
+        )
+        .await
+        .ok();
+        let provider = SharedCredentialsProvider::new(ReloadingProfileProvider::new(
+            "dev-ro", conf, files, parsed,
+        ));
+
+        assert!(provider.provide_credentials().await.is_err());
+        assert!(provider.provide_credentials().await.is_err());
+
+        std::fs::write(
+            &path,
+            "[dev-ro]\naws_access_key_id = AKIAREFRESHED000001\naws_secret_access_key = secret\n",
+        )
+        .unwrap();
+        assert_eq!(resolved_key(&provider).await, "AKIAREFRESHED000001");
     }
 
     #[tokio::test]
