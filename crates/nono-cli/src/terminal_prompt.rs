@@ -10,8 +10,7 @@ const CONSENT_INPUT_DELAY: Duration = Duration::from_secs(1);
 // Herdr shows only the root OSC 7501 record, so report blocked there. A prompt
 // waits inside an agent's tool call, so the agent works again after it. Keep request
 // data private and skip the optional query, whose reply would enter the consent stream.
-const APPROVAL_BLOCKED: &[u8] =
-    b"\x1b]7501;state=blocked:kind=permission\x1b\\";
+const APPROVAL_BLOCKED: &[u8] = b"\x1b]7501;state=blocked:kind=permission\x1b\\";
 const APPROVAL_CLEAR: &[u8] = b"\x1b]7501;state=working\x1b\\";
 
 /// Return whether a controlling terminal is available for a consent prompt.

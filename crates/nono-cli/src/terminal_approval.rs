@@ -735,9 +735,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(2))
                 .expect("both reports");
             worker.join().expect("terminal worker");
-            assert!(blocked.ends_with(
-                b"\x1b]7501;state=blocked:kind=permission\x1b\\"
-            ));
+            assert!(blocked.ends_with(b"\x1b]7501;state=blocked:kind=permission\x1b\\"));
             assert!(clear.ends_with(b"\x1b]7501;state=working\x1b\\"));
             assert!(
                 expected(&result),
