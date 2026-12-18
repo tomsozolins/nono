@@ -1432,6 +1432,7 @@ mod intercept_tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
 

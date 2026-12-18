@@ -374,6 +374,10 @@ pub struct ApprovalBackendConfig {
     pub auth: Option<ApprovalBackendAuth>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Terminal only: offer "always (this session)" answers for network, unix socket and
+    /// endpoint prompts. Default true. With false, every prompt asks a one-shot [y/N].
+    #[serde(default)]
+    pub session_choices: Option<bool>,
     #[serde(default)]
     pub mode: Option<ApprovalChainMode>,
     #[serde(default)]
@@ -2263,6 +2267,12 @@ fn validate_approval_backend(
     backends: &BTreeMap<String, ApprovalBackendConfig>,
     report: &mut CommandPolicyValidationReport,
 ) {
+    if backend.session_choices.is_some() && backend.backend_type != ApprovalBackendType::Terminal {
+        report.error(
+            "invalid_approval_backend",
+            format!("approval backend '{name}' session_choices is only valid for type terminal"),
+        );
+    }
     match backend.backend_type {
         ApprovalBackendType::Terminal => {
             if backend.url.is_some() || backend.mode.is_some() || !backend.backends.is_empty() {
@@ -6496,6 +6506,7 @@ mod tests {
             mode: None,
             backends: Vec::new(),
             auth: None,
+            session_choices: None,
         }
     }
 
@@ -6780,6 +6791,7 @@ mod tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
 

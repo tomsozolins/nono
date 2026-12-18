@@ -34,7 +34,7 @@ pub struct TerminalApproval;
 
 impl ApprovalBackend for TerminalApproval {
     fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision> {
-        self.request_approval_with_timeout(request, TERMINAL_APPROVAL_TIMEOUT, None)
+        self.request_approval_with_timeout(request, TERMINAL_APPROVAL_TIMEOUT, None, true)
     }
 
     fn request_approval_with_deadline(
@@ -42,7 +42,7 @@ impl ApprovalBackend for TerminalApproval {
         request: &ApprovalRequest,
         deadline: Instant,
     ) -> Result<ApprovalDecision> {
-        self.request_approval_with_timeout(request, TERMINAL_APPROVAL_TIMEOUT, Some(deadline))
+        self.request_approval_with_timeout(request, TERMINAL_APPROVAL_TIMEOUT, Some(deadline), true)
     }
 
     fn backend_name(&self) -> &str {
@@ -60,6 +60,7 @@ impl TerminalApproval {
         request: &ApprovalRequest,
         timeout: Duration,
         caller_deadline: Option<Instant>,
+        session_choices: bool,
     ) -> Result<ApprovalDecision> {
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
             NonoError::ConfigParse("Terminal approval timeout is too large".to_string())
@@ -83,6 +84,7 @@ impl TerminalApproval {
             Self::prompt(
                 request,
                 deadline,
+                session_choices,
                 crate::terminal_prompt::read_approval_line_until,
             )
         })
@@ -92,6 +94,7 @@ impl TerminalApproval {
     fn prompt(
         request: &ApprovalRequest,
         deadline: Instant,
+        session_choices: bool,
         read_line: impl FnOnce(&str, Instant) -> Result<Option<String>>,
     ) -> Result<ApprovalDecision> {
         // Serialize the request text as well as the read, so concurrent hosts
@@ -210,7 +213,8 @@ impl TerminalApproval {
         // choices so an "always" answer suppresses re-prompting for the rest
         // of the session (for endpoints, within the rule scope shown). Every
         // other request type keeps the one-shot [y/N] prompt.
-        let is_network = matches!(
+        let is_network = session_choices
+            && matches!(
             request,
             ApprovalRequest::Network { .. }
                 | ApprovalRequest::UnixSocket { .. }
@@ -647,6 +651,30 @@ mod tests {
     // ── backend name ─────────────────────────────────────────────────────────
 
     #[test]
+    fn prompts_without_session_choices_ask_yes_or_no() {
+        let _serial = prompt_test_guard();
+        for request in [network_request(), unix_socket_request(), endpoint_request()] {
+            for (input, granted) in [("y", true), ("1", false), ("2", false), ("4", false), ("", false)] {
+                let decision = TerminalApproval::prompt(
+                    &request,
+                    Instant::now() + Duration::from_secs(5),
+                    false,
+                    |prompt, _| {
+                        assert!(prompt.contains("[y/N]"));
+                        Ok(Some(input.to_string()))
+                    },
+                )
+                .expect("prompt");
+                if granted {
+                    assert!(matches!(decision, ApprovalDecision::Granted));
+                } else {
+                    assert!(matches!(decision, ApprovalDecision::Denied { .. }), "{input:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_terminal_approval_backend_name() {
         let backend = TerminalApproval;
         assert_eq!(backend.backend_name(), "terminal");
@@ -728,7 +756,7 @@ mod tests {
                 Duration::from_secs(5)
             };
             let result =
-                TerminalApproval::prompt(&request, Instant::now() + timeout, |prompt, deadline| {
+                TerminalApproval::prompt(&request, Instant::now() + timeout, true, |prompt, deadline| {
                     read_consent_line_from(tty.into(), prompt, Duration::ZERO, Some(deadline), true)
                 });
             let (blocked, clear) = rx
@@ -758,10 +786,7 @@ mod tests {
         let saved = nix::sys::termios::tcgetattr(&observer).expect("save terminal state");
         let (finished_tx, finished_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let result = TerminalApproval::prompt(
-                &network_request(),
-                Instant::now() + Duration::from_millis(50),
-                |prompt, deadline| {
+            let result = TerminalApproval::prompt(&network_request(), Instant::now() + Duration::from_millis(50), true, |prompt, deadline| {
                     read_consent_line_from(
                         std::fs::File::from(slave),
                         prompt,
@@ -792,10 +817,7 @@ mod tests {
         // next reader discards it, times out without fresh input, and releases
         // the same prompt slot rather than competing with an abandoned reader.
         nix::unistd::write(&master, b"1\n").expect("late answer");
-        let second = TerminalApproval::prompt(
-            &network_request(),
-            Instant::now() + Duration::from_millis(50),
-            |prompt, deadline| {
+        let second = TerminalApproval::prompt(&network_request(), Instant::now() + Duration::from_millis(50), true, |prompt, deadline| {
                 read_consent_line_from(
                     std::fs::File::from(observer),
                     prompt,
@@ -893,10 +915,7 @@ mod tests {
             ("2", ApprovalDecision::GrantedForSession),
             ("4", ApprovalDecision::DeniedForSession),
         ] {
-            let decision = TerminalApproval::prompt(
-                &endpoint_request(),
-                Instant::now() + Duration::from_secs(5),
-                |prompt, _| {
+            let decision = TerminalApproval::prompt(&endpoint_request(), Instant::now() + Duration::from_secs(5), true, |prompt, _| {
                     assert!(prompt.contains("1-4"));
                     Ok(Some(input.to_string()))
                 },
@@ -908,10 +927,7 @@ mod tests {
             );
         }
         assert!(
-            TerminalApproval::prompt(
-                &endpoint_request(),
-                Instant::now() + Duration::from_secs(5),
-                |_, _| Ok(Some(String::new())),
+            TerminalApproval::prompt(&endpoint_request(), Instant::now() + Duration::from_secs(5), true, |_, _| Ok(Some(String::new())),
             )
             .expect("prompt")
             .is_denied()
@@ -926,10 +942,7 @@ mod tests {
             ("2", ApprovalDecision::GrantedForSession),
             ("4", ApprovalDecision::DeniedForSession),
         ] {
-            let decision = TerminalApproval::prompt(
-                &unix_socket_request(),
-                Instant::now() + Duration::from_secs(5),
-                |prompt, _| {
+            let decision = TerminalApproval::prompt(&unix_socket_request(), Instant::now() + Duration::from_secs(5), true, |prompt, _| {
                     assert!(prompt.contains("1-4"));
                     Ok(Some(input.to_string()))
                 },
@@ -942,10 +955,7 @@ mod tests {
         }
         for input in ["", "3", "invalid"] {
             assert!(
-                TerminalApproval::prompt(
-                    &unix_socket_request(),
-                    Instant::now() + Duration::from_secs(5),
-                    |_, _| Ok(Some(input.to_string())),
+                TerminalApproval::prompt(&unix_socket_request(), Instant::now() + Duration::from_secs(5), true, |_, _| Ok(Some(input.to_string())),
                 )
                 .expect("prompt")
                 .is_denied()
