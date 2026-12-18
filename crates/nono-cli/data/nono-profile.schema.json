@@ -1896,6 +1896,10 @@
           "minimum": 1,
           "description": "Backend-specific approval timeout in seconds. Terminal defaults to 600 seconds and bounds prompt-slot waiting, anti-typeahead delay, and answer reading; expiry denies and releases the prompt reader. Webhook defaults to 60 seconds. Set this on terminal/webhook backends; chain bounds derive from their children."
         },
+        "session_choices": {
+          "type": "boolean",
+          "description": "Terminal only. Offer \"always (this session)\" answers for network, unix socket and endpoint prompts. Default true. With false, every prompt asks a one-shot [y/N]. Applies to the prompts this backend answers: set it on the backends of security.approval_backends, network.approval_backends and command_policies.approval_backends to cover all prompts."
+        },
         "mode": {
           "type": "string",
           "enum": ["all", "any"],

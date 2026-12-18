@@ -5237,6 +5237,7 @@ mod tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
         policies.credentials.insert(

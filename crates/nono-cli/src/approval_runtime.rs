@@ -274,6 +274,7 @@ fn build_approval_backend(
     let backend: Arc<dyn ApprovalBackend> = match backend_config.backend_type {
         ApprovalBackendType::Terminal => Arc::new(NamedTerminalApproval {
             name: name.to_string(),
+            session_choices: backend_config.session_choices.unwrap_or(true),
             timeout: backend_config
                 .timeout_secs
                 .map(Duration::from_secs)
@@ -304,6 +305,7 @@ fn build_approval_backend(
 struct NamedTerminalApproval {
     name: String,
     timeout: Duration,
+    session_choices: bool,
 }
 
 impl ApprovalBackend for NamedTerminalApproval {
@@ -312,11 +314,21 @@ impl ApprovalBackend for NamedTerminalApproval {
         request: &ApprovalRequest,
         deadline: Instant,
     ) -> Result<ApprovalDecision> {
-        TerminalApproval.request_approval_with_timeout(request, self.timeout, Some(deadline))
+        TerminalApproval.request_approval_with_timeout(
+            request,
+            self.timeout,
+            Some(deadline),
+            self.session_choices,
+        )
     }
 
     fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision> {
-        TerminalApproval.request_approval_with_timeout(request, self.timeout, None)
+        TerminalApproval.request_approval_with_timeout(
+            request,
+            self.timeout,
+            None,
+            self.session_choices,
+        )
     }
 
     fn backend_name(&self) -> &str {
@@ -1042,6 +1054,7 @@ mod tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
         backends
@@ -1057,6 +1070,7 @@ mod tests {
             mode: (backend_type == ApprovalBackendType::Chain).then_some(ApprovalChainMode::Any),
             backends: children.iter().map(|c| c.to_string()).collect(),
             auth: None,
+            session_choices: None,
         };
         backends.insert(
             "prompt".to_string(),
@@ -1246,6 +1260,7 @@ mod tests {
     fn expired_named_terminal_does_not_open_a_prompt() {
         let backend = NamedTerminalApproval {
             name: "terminal".to_string(),
+            session_choices: true,
             timeout: Duration::from_secs(600),
         };
         assert!(matches!(
@@ -1424,6 +1439,7 @@ mod tests {
             mode: None,
             backends: Vec::new(),
             auth: None,
+            session_choices: None,
         }
     }
 
@@ -1503,6 +1519,7 @@ mod tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
 
@@ -1527,6 +1544,7 @@ mod tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
 
@@ -1562,6 +1580,7 @@ mod tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
 

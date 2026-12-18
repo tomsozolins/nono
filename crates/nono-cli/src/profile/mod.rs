@@ -8546,6 +8546,7 @@ mod tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
         base.security.approval_defaults = Some(ApprovalDefaultsConfig {
@@ -8563,6 +8564,7 @@ mod tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
 
@@ -8603,6 +8605,7 @@ mod tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
         base.network.approval_defaults = Some(ApprovalDefaultsConfig {
@@ -8620,6 +8623,7 @@ mod tests {
                 mode: None,
                 backends: Vec::new(),
                 auth: None,
+                session_choices: None,
             },
         );
 
