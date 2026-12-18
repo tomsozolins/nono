@@ -2484,8 +2484,13 @@
         },
         "allow_domain": {
           "type": "array",
-          "items": { "type": "string" },
-          "description": "Hostname egress allow-list. Valid only with an enforceable nono proxy/helper mode."
+          "items": {
+            "oneOf": [
+              { "type": "string" },
+              { "$ref": "#/$defs/AllowDomainWithEndpoints" }
+            ]
+          },
+          "description": "Hostname egress allow-list. Valid only with an enforceable nono proxy/helper mode. An entry with endpoint rules is TLS-intercepted by the command proxy."
         },
         "tcp_connect_ports": {
           "type": "array",

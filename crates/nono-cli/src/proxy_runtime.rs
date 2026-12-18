@@ -3554,13 +3554,15 @@ fn start_command_scoped_proxies(
         }
         let mut config = base.clone();
         config.bind_port = 0;
-        config.allowed_hosts = match sandbox.network.as_ref() {
-            Some(network) if network.allow_all => vec!["*".to_string()],
-            Some(network) => network.allow_domain.clone(),
-            None => Vec::new(),
+        let (allowed_hosts, endpoint_routes) = match sandbox.network.as_ref() {
+            Some(network) if network.allow_all => (vec!["*".to_string()], Vec::new()),
+            Some(network) => command_allow_domain_routes(&network.allow_domain)?,
+            None => (Vec::new(), Vec::new()),
         };
+        config.allowed_hosts = allowed_hosts;
         config.strict_filter = true;
         retain_scoped_proxy_routes(&mut config, &credential_names);
+        config.routes.extend(endpoint_routes);
         // A scoped proxy may need TLS interception for endpoint-enforced
         // credential routes. Give each listener its own bundle path so one
         // ephemeral CA cannot overwrite another listener's trust anchor.
@@ -3597,6 +3599,37 @@ fn start_command_scoped_proxies(
         handles.push(handle);
     }
     Ok((envs, handles))
+}
+
+/// Split a command sandbox's `allow_domain` into hosts for the filter and
+/// TLS-intercepted `_ep_` routes for entries with endpoint rules.
+fn command_allow_domain_routes(
+    entries: &[crate::profile::AllowDomainEntry],
+) -> Result<(Vec<String>, Vec<nono_proxy::config::RouteConfig>)> {
+    let (restricted, plain): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .cloned()
+        .partition(crate::profile::AllowDomainEntry::has_endpoint_restrictions);
+    let mut hosts: Vec<String> = plain
+        .iter()
+        .map(|entry| entry.domain().to_string())
+        .collect();
+    if restricted.is_empty() {
+        return Ok((hosts, Vec::new()));
+    }
+    let net_policy = network_policy::load_network_policy(
+        crate::config::embedded::embedded_network_policy_json(),
+    )?;
+    let (_, routes) = network_policy::partition_allow_domain(&net_policy, &restricted)?;
+    for route in &routes {
+        let host = route
+            .upstream
+            .strip_prefix("https://")
+            .or_else(|| route.upstream.strip_prefix("http://"))
+            .unwrap_or(&route.upstream);
+        hosts.push(host.to_string());
+    }
+    Ok((hosts, routes))
 }
 
 fn validate_scoped_proxy_env(vars: &[(String, String)], scope: &str) -> Result<()> {
@@ -3952,7 +3985,7 @@ mod tests {
     fn domain_sandbox(domain: &str) -> CommandSandboxConfig {
         CommandSandboxConfig {
             network: Some(CommandNetworkConfig {
-                allow_domain: vec![domain.to_string()],
+                allow_domain: vec![crate::profile::AllowDomainEntry::Plain(domain.to_string())],
                 ..CommandNetworkConfig::default()
             }),
             ..CommandSandboxConfig::default()
@@ -3963,8 +3996,38 @@ mod tests {
         sandbox
             .network
             .iter()
-            .flat_map(|network| network.allow_domain.iter().map(String::as_str))
+            .flat_map(|network| network.allow_domain.iter().map(crate::profile::AllowDomainEntry::domain))
             .collect()
+    }
+
+    #[test]
+    fn command_allow_domain_endpoint_policy_becomes_intercepted_route() {
+        let entries: Vec<crate::profile::AllowDomainEntry> =
+            serde_json::from_value(serde_json::json!([
+                "example.com",
+                {
+                    "domain": "git.example.com",
+                    "endpoint_policy": {
+                        "default": { "decision": "approve" },
+                        "allow": [{ "method": "GET", "path": "/**" }]
+                    }
+                }
+            ]))
+            .expect("allow_domain entries");
+
+        let (hosts, routes) = command_allow_domain_routes(&entries).expect("routes");
+
+        assert_eq!(hosts, vec!["example.com", "git.example.com"]);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].prefix, "_ep_git.example.com");
+        assert_eq!(routes[0].upstream, "https://git.example.com");
+        assert!(routes[0].credential_key.is_none());
+        let policy = routes[0].endpoint_policy.as_ref().expect("endpoint policy");
+        assert_eq!(
+            policy.default.decision,
+            nono_proxy::config::EndpointPolicyDecision::Approve
+        );
+        assert_eq!(policy.allow.len(), 1);
     }
 
     #[test]

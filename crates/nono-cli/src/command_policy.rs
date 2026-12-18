@@ -1145,8 +1145,9 @@ pub enum ResourceFallbackConfig {
 pub struct CommandNetworkConfig {
     #[serde(default)]
     pub allow_all: bool,
+    /// Plain hosts, or `{domain, endpoint_policy}` entries as in the profile `network`.
     #[serde(default)]
-    pub allow_domain: Vec<String>,
+    pub allow_domain: Vec<crate::profile::AllowDomainEntry>,
     #[serde(default)]
     pub tcp_connect_ports: Vec<u16>,
     #[serde(default)]
@@ -1165,7 +1166,7 @@ impl CommandNetworkConfig {
     fn merge_child(&self, child: &Self) -> Self {
         Self {
             allow_all: self.allow_all || child.allow_all,
-            allow_domain: dedup_append(&self.allow_domain, &child.allow_domain),
+            allow_domain: crate::profile::merge_allow_domain(&self.allow_domain, &child.allow_domain),
             tcp_connect_ports: dedup_append(&self.tcp_connect_ports, &child.tcp_connect_ports),
             tcp_bind_ports: dedup_append(&self.tcp_bind_ports, &child.tcp_bind_ports),
             open_port: dedup_append(&self.open_port, &child.open_port),
@@ -3235,12 +3236,35 @@ fn validate_network(
             ),
         );
     }
-    for pattern in &network.allow_domain {
-        if let Err(err) = nono::net_filter::validate_host_pattern(pattern) {
+    for entry in &network.allow_domain {
+        if let Err(err) = nono::net_filter::validate_host_pattern(entry.domain()) {
             report.error(
                 "invalid_network_pattern",
                 format!("command '{command_name}' from.{caller} allow_domain: {err}"),
             );
+        }
+        if let crate::profile::AllowDomainEntry::WithEndpoints {
+            domain,
+            endpoints,
+            endpoint_policy,
+        } = entry
+        {
+            if !endpoints.is_empty() && endpoint_policy.is_some() {
+                report.error(
+                    "invalid_network_pattern",
+                    format!(
+                        "command '{command_name}' from.{caller} allow_domain entry '{domain}' sets both endpoints and endpoint_policy; use one"
+                    ),
+                );
+            }
+            if entry.has_endpoint_restrictions() && domain.contains('*') {
+                report.error(
+                    "invalid_network_pattern",
+                    format!(
+                        "command '{command_name}' from.{caller} allow_domain entry '{domain}' needs an exact host for endpoint rules"
+                    ),
+                );
+            }
         }
     }
 
@@ -4441,7 +4465,7 @@ mod tests {
         if let Some(git) = config.commands.get_mut("git") {
             git.sandbox = Some(CommandSandboxConfig {
                 network: Some(CommandNetworkConfig {
-                    allow_domain: vec!["api.openai.com".to_string()],
+                    allow_domain: vec![crate::profile::AllowDomainEntry::Plain("api.openai.com".to_string())],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -4461,6 +4485,52 @@ mod tests {
     }
 
     #[test]
+    fn command_network_accepts_allow_domain_endpoint_policy() {
+        let network: CommandNetworkConfig = serde_json::from_value(serde_json::json!({
+            "allow_domain": [
+                "example.com",
+                {
+                    "domain": "git.example.com",
+                    "endpoint_policy": {
+                        "default": { "decision": "approve" },
+                        "allow": [{ "method": "GET", "path": "/**" }]
+                    }
+                },
+                {
+                    "domain": "*.example.org",
+                    "endpoint_policy": {
+                        "allow": [{ "method": "GET", "path": "/**" }]
+                    }
+                }
+            ]
+        }))
+        .expect("command network with endpoint policy");
+        assert!(network.allow_domain[1].has_endpoint_restrictions());
+
+        let mut config = active_git_config();
+        if let Some(git) = config.commands.get_mut("git") {
+            git.sandbox = Some(CommandSandboxConfig {
+                network: Some(network),
+                ..Default::default()
+            });
+        }
+        let report =
+            validate_command_policies(Some(&config), CommandPolicyValidationScope::Resolved);
+
+        assert_eq!(
+            report
+                .errors
+                .iter()
+                .filter(|f| f.code == "invalid_network_pattern")
+                .map(|f| f.message.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "command 'git' from.session allow_domain entry '*.example.org' needs an exact host for endpoint rules"
+            ]
+        );
+    }
+
+    #[test]
     fn chained_network_accepts_proxy_allow_domain() {
         let mut config = active_git_config();
         config
@@ -4474,7 +4544,7 @@ mod tests {
                 "git".to_string(),
                 CommandFromConfig::Policy(Box::new(CommandSandboxConfig {
                     network: Some(CommandNetworkConfig {
-                        allow_domain: vec!["api.openai.com".to_string()],
+                        allow_domain: vec![crate::profile::AllowDomainEntry::Plain("api.openai.com".to_string())],
                         ..Default::default()
                     }),
                     ..Default::default()
