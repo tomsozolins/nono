@@ -1986,7 +1986,7 @@ fn collect_tool_sandbox_proxy_grants(
 
         let route = crate::profile::CustomCredentialDef {
             redeem_phantoms: Vec::new(),
-            upgrades: Vec::new(),
+            upgrades: credential.upgrades.clone(),
             upstream,
             credential_key,
             auth: None,
@@ -4914,6 +4914,69 @@ mod tests {
             "localhost,127.0.0.1,redis,*.internal.example"
         );
         handle.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn tool_sandbox_proxy_credentials_forward_websocket_upgrades() -> Result<()> {
+        let upgrades = vec![nono_proxy::config::WebSocketRuleConfig {
+            path: "/api/v1/namespaces/*/pods/*/exec".to_string(),
+        }];
+        let mut policies = CommandPoliciesConfig::default();
+        policies.credentials.insert(
+            "kube".to_string(),
+            CommandCredentialConfig {
+                credential_type: CommandCredentialType::Proxy,
+                upstream: Some("https://k8s.example.com".to_string()),
+                credential_key: Some("kube-token".to_string()),
+                env_var: Some("KUBE_TOKEN".to_string()),
+                upgrades: upgrades.clone(),
+                ..CommandCredentialConfig::default()
+            },
+        );
+        policies.commands.insert(
+            "kubectl".to_string(),
+            CommandPolicyConfig {
+                sandbox: Some(CommandSandboxConfig {
+                    credentials: vec![CommandCredentialGrantConfig::Policy(
+                        CommandCredentialGrantPolicyConfig {
+                            name: "kube".to_string(),
+                            endpoint_policy: Some(EndpointPolicyConfig {
+                                default: PolicyDecisionConfig::Decision(PolicyDecision::Deny),
+                                allow: vec![EndpointRuleConfig {
+                                    method: "GET".to_string(),
+                                    path: "/**".to_string(),
+                                    backend: None,
+                                    reason: None,
+                                    timeout_secs: None,
+                                    operations: None,
+                                }],
+                                ..EndpointPolicyConfig::default()
+                            }),
+                        },
+                    )],
+                    ..CommandSandboxConfig::default()
+                }),
+                ..CommandPolicyConfig::default()
+            },
+        );
+
+        let mut credentials = Vec::new();
+        let mut custom_credentials = HashMap::new();
+        extend_proxy_settings_with_tool_sandbox_credentials(
+            Some(&policies),
+            &nono::CapabilitySet::default(),
+            &mut credentials,
+            &mut custom_credentials,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashSet::new(),
+        )?;
+
+        let route = custom_credentials
+            .get("kube")
+            .ok_or_else(|| NonoError::ConfigParse("missing kube route".to_string()))?;
+        assert_eq!(route.upgrades, upgrades);
         Ok(())
     }
 

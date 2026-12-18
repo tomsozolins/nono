@@ -453,6 +453,9 @@ pub struct CommandCredentialConfig {
     /// infrastructure from #1981.
     #[serde(default)]
     pub aws_auth: Option<nono_proxy::config::AwsAuthConfig>,
+    /// WebSocket paths allowed on this proxy upstream, subject to endpoint_policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upgrades: Vec<nono_proxy::config::WebSocketRuleConfig>,
 }
 
 impl Default for CommandCredentialConfig {
@@ -473,6 +476,7 @@ impl Default for CommandCredentialConfig {
             source: None,
             format: None,
             aws_auth: None,
+            upgrades: Vec::new(),
         }
     }
 }
@@ -2804,6 +2808,26 @@ fn validate_credential(
             report.error(
                 "invalid_credential",
                 format!("ambient credential '{name}' {err}"),
+            );
+        }
+    }
+    if !credential.upgrades.is_empty() {
+        if credential.credential_type != CommandCredentialType::Proxy {
+            report.error(
+                "invalid_credential",
+                format!("credential '{name}' upgrades are only valid for proxy credentials"),
+            );
+        } else if credential.aws_auth.is_some() {
+            report.error(
+                "invalid_credential",
+                format!("proxy credential '{name}' cannot use upgrades with aws_auth"),
+            );
+        } else if let Err(err) =
+            nono_proxy::config::CompiledUpgradeRules::compile(&credential.upgrades)
+        {
+            report.error(
+                "invalid_credential",
+                format!("proxy credential '{name}' upgrades: {err}"),
             );
         }
     }
@@ -7172,6 +7196,39 @@ mod tests {
         let mut report = CommandPolicyValidationReport::default();
         validate_credential("cred", credential, &mut report);
         report
+    }
+
+    #[test]
+    fn command_credential_upgrades_validate() {
+        let rule = |path: &str| nono_proxy::config::WebSocketRuleConfig {
+            path: path.to_string(),
+        };
+        let proxy = |path: &str| CommandCredentialConfig {
+            credential_type: CommandCredentialType::Proxy,
+            upstream: Some("https://k8s.example.com".to_string()),
+            credential_key: Some("file:///unused".to_string()),
+            env_var: Some("KUBE_UNUSED".to_string()),
+            upgrades: vec![rule(path)],
+            ..Default::default()
+        };
+        let errors = |cred: &CommandCredentialConfig| validate_one(cred).errors;
+
+        assert!(errors(&proxy("/api/v1/namespaces/*/pods/*/exec")).is_empty());
+        assert!(
+            errors(&proxy("exec"))
+                .iter()
+                .any(|e| e.message.contains("upgrades"))
+        );
+        let socket = CommandCredentialConfig {
+            path: Some("/tmp/agent.sock".to_string()),
+            upgrades: vec![rule("/exec")],
+            ..Default::default()
+        };
+        assert!(
+            errors(&socket)
+                .iter()
+                .any(|e| e.message.contains("only valid for proxy credentials"))
+        );
     }
 
     #[test]
