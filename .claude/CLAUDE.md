@@ -15,7 +15,6 @@ Each patch is one PR in this fork. Its PR description gives the purpose and the 
 | PR | Patch | Upstream | Drop it when |
 |---|---|---|---|
 | https://github.com/tomsozolins/nono/pull/2 | Read the operation of a dotted `X-Amz-Target` (CloudTrail) | - | nono reads the operation of a dotted `X-Amz-Target` |
-| https://github.com/tomsozolins/nono/pull/4 | `tls_ca = "kubeconfig:<path>"` trusts the cluster CAs of a kubeconfig | - | nono can trust kubeconfig cluster CAs |
 | https://github.com/tomsozolins/nono/pull/5 | Show the agent as blocked during a terminal approval, plus the root record | https://github.com/nolabs-ai/nono/pull/2459 | a nono or Herdr release shows the agent as blocked during a nono prompt |
 | https://github.com/tomsozolins/nono/pull/6 | `session_choices` on terminal approval backends (stacked on #5) | - | nono has an option for the session choices |
 | https://github.com/tomsozolins/nono/pull/7 | WebSocket `upgrades` on custom credential routes | https://github.com/nolabs-ai/nono/pull/2451 | a nono release includes upstream PR 2451 |
