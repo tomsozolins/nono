@@ -1159,6 +1159,10 @@ pub struct CommandNetworkConfig {
     /// Localhost port ranges this command may bind, as `[start, end]` pairs.
     #[serde(default)]
     pub open_port_range: Vec<[u16; 2]>,
+    /// Hosts allowed only through their endpoint rules, as `{domain, endpoint_policy}`
+    /// entries of the profile `network.allow_domain`. The command proxy TLS-intercepts them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoint_policies: Vec<crate::profile::AllowDomainEntry>,
 }
 
 impl CommandNetworkConfig {
@@ -1170,6 +1174,10 @@ impl CommandNetworkConfig {
             tcp_bind_ports: dedup_append(&self.tcp_bind_ports, &child.tcp_bind_ports),
             open_port: dedup_append(&self.open_port, &child.open_port),
             open_port_range: dedup_append(&self.open_port_range, &child.open_port_range),
+            endpoint_policies: crate::profile::merge_allow_domain(
+                &self.endpoint_policies,
+                &child.endpoint_policies,
+            ),
         }
     }
 }
@@ -3201,6 +3209,46 @@ fn valid_env_matcher_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
+/// Check one `endpoint_policies` entry: an exact host that `allow_domain` also lists,
+/// with endpoint rules.
+pub(crate) fn command_endpoint_policy_entry(
+    entry: &crate::profile::AllowDomainEntry,
+    allow_domain: &[String],
+) -> std::result::Result<(), String> {
+    let crate::profile::AllowDomainEntry::WithEndpoints {
+        domain,
+        endpoints,
+        endpoint_policy,
+    } = entry
+    else {
+        return Err(format!(
+            "'{}' has no endpoint rules; use allow_domain",
+            entry.domain()
+        ));
+    };
+    if !entry.has_endpoint_restrictions() {
+        return Err(format!(
+            "'{domain}' has no endpoint rules; use allow_domain"
+        ));
+    }
+    if !endpoints.is_empty() && endpoint_policy.is_some() {
+        return Err(format!(
+            "'{domain}' sets both endpoints and endpoint_policy; use one"
+        ));
+    }
+    nono::net_filter::validate_host_pattern(domain).map_err(|err| err.to_string())?;
+    if domain.contains('*') {
+        return Err(format!("'{domain}' needs an exact host for endpoint rules"));
+    }
+    if !allow_domain
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(domain))
+    {
+        return Err(format!("'{domain}' must also be listed in allow_domain"));
+    }
+    Ok(())
+}
+
 fn validate_network(
     command_name: &str,
     caller: &str,
@@ -3240,6 +3288,14 @@ fn validate_network(
             report.error(
                 "invalid_network_pattern",
                 format!("command '{command_name}' from.{caller} allow_domain: {err}"),
+            );
+        }
+    }
+    for entry in &network.endpoint_policies {
+        if let Err(err) = command_endpoint_policy_entry(entry, &network.allow_domain) {
+            report.error(
+                "invalid_network_pattern",
+                format!("command '{command_name}' from.{caller} endpoint_policies: {err}"),
             );
         }
     }
@@ -4457,6 +4513,50 @@ mod tests {
                 .info
                 .iter()
                 .any(|finding| finding.code == "proxy_domain_network_policy")
+        );
+    }
+
+    #[test]
+    fn command_network_endpoint_policies_need_an_allowed_exact_host() {
+        let network: CommandNetworkConfig = serde_json::from_value(serde_json::json!({
+            "allow_domain": ["git.example.com", "*.example.org"],
+            "endpoint_policies": [
+                {
+                    "domain": "git.example.com",
+                    "endpoint_policy": {
+                        "default": { "decision": "approve" },
+                        "allow": [{ "method": "GET", "path": "/**" }]
+                    }
+                },
+                { "domain": "*.example.org", "endpoint_policy": { "allow": [] } },
+                { "domain": "other.example.com", "endpoint_policy": { "allow": [] } },
+                "plain.example.com"
+            ]
+        }))
+        .expect("command network with endpoint policies");
+
+        let mut config = active_git_config();
+        if let Some(git) = config.commands.get_mut("git") {
+            git.sandbox = Some(CommandSandboxConfig {
+                network: Some(network),
+                ..Default::default()
+            });
+        }
+        let report =
+            validate_command_policies(Some(&config), CommandPolicyValidationScope::Resolved);
+
+        assert_eq!(
+            report
+                .errors
+                .iter()
+                .filter(|f| f.code == "invalid_network_pattern")
+                .map(|f| f.message.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "command 'git' from.session endpoint_policies: '*.example.org' needs an exact host for endpoint rules",
+                "command 'git' from.session endpoint_policies: 'other.example.com' must also be listed in allow_domain",
+                "command 'git' from.session endpoint_policies: 'plain.example.com' has no endpoint rules; use allow_domain",
+            ]
         );
     }
 

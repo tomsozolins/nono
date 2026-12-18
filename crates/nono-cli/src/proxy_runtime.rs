@@ -3549,6 +3549,7 @@ fn start_command_scoped_proxies(
         let mut retained = base.clone();
         retain_scoped_proxy_routes(&mut retained, &credential_names);
         reject_command_access_to_capture_hosts(&capture_hosts, sandbox, &retained.routes, &scope)?;
+        let endpoint_routes = command_endpoint_routes(sandbox)?;
         if !requires_command_scoped_proxy(sandbox, &credential_names) {
             continue;
         }
@@ -3561,6 +3562,7 @@ fn start_command_scoped_proxies(
         };
         config.strict_filter = true;
         retain_scoped_proxy_routes(&mut config, &credential_names);
+        config.routes.extend(endpoint_routes);
         // A scoped proxy may need TLS interception for endpoint-enforced
         // credential routes. Give each listener its own bundle path so one
         // ephemeral CA cannot overwrite another listener's trust anchor.
@@ -3620,6 +3622,36 @@ fn scoped_proxy_credential_names<'a>(
         .into_iter()
         .filter(|name| proxy.tool_sandbox_proxy_credentials.contains(*name) && seen.insert(*name))
         .collect()
+}
+
+/// TLS-intercepted `_ep_` routes for the `endpoint_policies` of a command sandbox.
+fn command_endpoint_routes(
+    sandbox: &crate::command_policy::CommandSandboxConfig,
+) -> Result<Vec<nono_proxy::config::RouteConfig>> {
+    let Some(network) = sandbox
+        .network
+        .as_ref()
+        .filter(|network| !network.endpoint_policies.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    if network.allow_all {
+        return Err(NonoError::ConfigParse(
+            "command network endpoint_policies cannot be combined with allow_all".to_string(),
+        ));
+    }
+    for entry in &network.endpoint_policies {
+        crate::command_policy::command_endpoint_policy_entry(entry, &network.allow_domain)
+            .map_err(|err| {
+                NonoError::ConfigParse(format!("command network endpoint_policies: {err}"))
+            })?;
+    }
+    let net_policy = network_policy::load_network_policy(
+        crate::config::embedded::embedded_network_policy_json(),
+    )?;
+    let (_, routes) =
+        network_policy::partition_allow_domain(&net_policy, &network.endpoint_policies)?;
+    Ok(routes)
 }
 
 fn requires_command_scoped_proxy(
@@ -3965,6 +3997,60 @@ mod tests {
             .iter()
             .flat_map(|network| network.allow_domain.iter().map(String::as_str))
             .collect()
+    }
+
+    #[test]
+    fn command_endpoint_policies_become_intercepted_routes() {
+        let sandbox: CommandSandboxConfig = serde_json::from_value(serde_json::json!({
+            "network": {
+                "allow_domain": ["example.com", "git.example.com"],
+                "endpoint_policies": [{
+                    "domain": "git.example.com",
+                    "endpoint_policy": {
+                        "default": { "decision": "approve" },
+                        "allow": [{ "method": "GET", "path": "/**" }]
+                    }
+                }]
+            }
+        }))
+        .expect("command sandbox");
+
+        let routes = command_endpoint_routes(&sandbox).expect("routes");
+
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].prefix, "_ep_git.example.com");
+        assert_eq!(routes[0].upstream, "https://git.example.com");
+        assert!(routes[0].credential_key.is_none());
+        let policy = routes[0].endpoint_policy.as_ref().expect("endpoint policy");
+        assert_eq!(
+            policy.default.decision,
+            nono_proxy::config::EndpointPolicyDecision::Approve
+        );
+        assert_eq!(policy.allow.len(), 1);
+        assert!(
+            command_endpoint_routes(&domain_sandbox("example.com"))
+                .expect("no routes")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn command_endpoint_policies_fail_closed_without_an_allowed_host() {
+        for network in [
+            serde_json::json!({
+                "allow_domain": ["example.com"],
+                "endpoint_policies": [{ "domain": "git.example.com", "endpoint_policy": { "allow": [] } }]
+            }),
+            serde_json::json!({
+                "allow_all": true,
+                "endpoint_policies": [{ "domain": "git.example.com", "endpoint_policy": { "allow": [] } }]
+            }),
+        ] {
+            let sandbox: CommandSandboxConfig =
+                serde_json::from_value(serde_json::json!({ "network": network }))
+                    .expect("command sandbox");
+            assert!(command_endpoint_routes(&sandbox).is_err());
+        }
     }
 
     #[test]
