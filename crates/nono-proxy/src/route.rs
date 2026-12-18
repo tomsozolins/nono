@@ -1097,9 +1097,6 @@ fn read_kubeconfig(path: &str) -> std::result::Result<String, rustls::Error> {
     Ok(text)
 }
 
-/// Size and modification time of a file. `None` when it has no metadata.
-type FileStamp = Option<(u64, Option<std::time::SystemTime>)>;
-
 /// What the kubeconfig of a route gives: one verifier for each cluster host,
 /// and one with only the base roots for all other hosts.
 #[derive(Debug)]
@@ -1112,13 +1109,14 @@ struct KubeconfigTrust {
 ///
 /// A host that a cluster entry of the kubeconfig names verifies against the
 /// base roots plus the CA of that entry. Other hosts verify against the base
-/// roots only. It reads the kubeconfig again when the size or modification
-/// time of the file changes.
+/// roots only. It reads the kubeconfig at the first handshake and keeps that
+/// trust until the proxy restarts. A missing file counts as an empty kubeconfig;
+/// a read error fails the handshake and is tried again next time.
 #[derive(Debug)]
 struct KubeconfigCaVerifier {
     base: rustls::RootCertStore,
     path: String,
-    cached: std::sync::Mutex<Option<(FileStamp, Arc<KubeconfigTrust>)>>,
+    trust: std::sync::Mutex<Option<Arc<KubeconfigTrust>>>,
 }
 
 impl KubeconfigCaVerifier {
@@ -1126,7 +1124,7 @@ impl KubeconfigCaVerifier {
         Self {
             base,
             path: path.to_string(),
-            cached: std::sync::Mutex::new(None),
+            trust: std::sync::Mutex::new(None),
         }
     }
 
@@ -1141,18 +1139,13 @@ impl KubeconfigCaVerifier {
         .map_err(|e| rustls::Error::General(format!("kubeconfig CA verifier: {e}")))
     }
 
-    /// The trust of the kubeconfig as it is now. Every error fails the handshake.
+    /// The trust of the kubeconfig, read at the first call. Every error fails the handshake.
     fn current(&self) -> std::result::Result<Arc<KubeconfigTrust>, rustls::Error> {
-        let stamp: FileStamp = std::fs::metadata(&self.path)
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()));
         let mut cached = self
-            .cached
+            .trust
             .lock()
             .map_err(|_| rustls::Error::General("kubeconfig CA cache is poisoned".to_string()))?;
-        if let Some((cached_stamp, trust)) = cached.as_ref()
-            && *cached_stamp == stamp
-        {
+        if let Some(trust) = cached.as_ref() {
             return Ok(Arc::clone(trust));
         }
         let text = read_kubeconfig(&self.path)?;
@@ -1182,7 +1175,7 @@ impl KubeconfigCaVerifier {
             Some(Self::webpki(self.base.clone())?)
         };
         let trust = Arc::new(KubeconfigTrust { by_host, base });
-        *cached = Some((stamp, Arc::clone(&trust)));
+        *cached = Some(Arc::clone(&trust));
         Ok(trust)
     }
 }
@@ -1315,7 +1308,7 @@ fn build_tls_connector(
         )));
     }
     let builder = match kubeconfig {
-        // Not a weaker check: the verifier is the standard one with a reloaded CA set.
+        // Not a weaker check: the verifier is the standard one with per-host kubeconfig CAs added.
         Some(path) => builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(KubeconfigCaVerifier::new(
@@ -2905,30 +2898,24 @@ AAAAAAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
     }
 
     #[test]
-    fn kubeconfig_ca_reloads_when_the_kubeconfig_changes() {
+    fn kubeconfig_ca_reads_the_kubeconfig_once() {
         let host = "abc.yl4.eu-north-1.eks.amazonaws.com";
         let (old_ca, old_leaf) = kubeconfig_test_ca(host);
         let (new_ca, new_leaf) = kubeconfig_test_ca(host);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config");
-        let verifier = kubeconfig_verifier(&path);
-
-        // No kubeconfig yet: nothing is trusted.
-        assert!(!kubeconfig_verifies(&verifier, &old_leaf, host));
-
         std::fs::write(&path, kubeconfig_yaml(&[(host, &old_ca)])).unwrap();
+        let verifier = kubeconfig_verifier(&path);
         assert!(kubeconfig_verifies(&verifier, &old_leaf, host));
         assert!(!kubeconfig_verifies(&verifier, &new_leaf, host));
 
-        // The cluster was created again with a new CA. The padding changes the size.
-        let padding = format!("# {}\n", "x".repeat(200));
-        std::fs::write(&path, kubeconfig_yaml(&[(host, &new_ca)]) + &padding).unwrap();
-        assert!(kubeconfig_verifies(&verifier, &new_leaf, host));
-        assert!(!kubeconfig_verifies(&verifier, &old_leaf, host));
+        // A later change to the file needs a proxy restart.
+        std::fs::write(&path, kubeconfig_yaml(&[(host, &new_ca)])).unwrap();
+        assert!(kubeconfig_verifies(&verifier, &old_leaf, host));
+        assert!(!kubeconfig_verifies(&verifier, &new_leaf, host));
 
         std::fs::remove_file(&path).unwrap();
-        assert!(!kubeconfig_verifies(&verifier, &new_leaf, host));
-        assert!(!kubeconfig_verifies(&verifier, &old_leaf, host));
+        assert!(kubeconfig_verifies(&verifier, &old_leaf, host));
     }
 
     #[test]
