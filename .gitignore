@@ -21,3 +21,8 @@ bindings/node/node_modules*
 # Nix build artifacts
 /result
 /result-*
+
+# Dev shell (direnv, cargo cache)
+.direnv/
+.env
+.cargo-home/

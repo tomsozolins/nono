@@ -113,6 +113,9 @@
         # Keep D-Bus tools in the development shell for manual Secret Service
         # testing; the package build itself uses the pure-Rust zbus client.
         buildInputs = [ pkgs.dbus pkgs.rustc pkgs.cargo ];
+        shellHook = ''
+          export CARGO_HOME="$PWD/.cargo-home"
+        '';
       };
     });
   };
