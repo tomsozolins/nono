@@ -165,6 +165,9 @@ fn intercept_argv_matcher_matches(
                     .all(|(expected, actual)| expected.as_bytes() == *actual)
             });
     }
+    if let Some(starts_with) = &matcher.starts_with {
+        return argv_window_starts_with(starts_with, args);
+    }
     false
 }
 
@@ -570,7 +573,25 @@ fn argv_matcher_matches(
                     .windows(contains.len())
                     .any(|window| window == contains.as_slice()));
     }
+    if let Some(starts_with) = &matcher.starts_with {
+        let args: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
+        return argv_window_starts_with(starts_with, &args);
+    }
     false
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn argv_window_starts_with(starts_with: &[String], args: &[&[u8]]) -> bool {
+    if starts_with.is_empty() || starts_with.iter().any(String::is_empty) {
+        return false;
+    }
+    args.len() >= starts_with.len()
+        && args.windows(starts_with.len()).any(|window| {
+            starts_with
+                .iter()
+                .zip(window.iter())
+                .all(|(expected, actual)| actual.starts_with(expected.as_bytes()))
+        })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -816,6 +837,7 @@ mod intercept_tests {
                 args: None,
                 match_config: Some(InterceptRuleMatchConfig {
                     argv: Some(ArgvMatcherConfig {
+                        starts_with: None,
                         exact: None,
                         prefix: None,
                         contains: Some(vec!["push".to_string(), "--force".to_string()]),
@@ -852,6 +874,7 @@ mod intercept_tests {
                 args: None,
                 match_config: Some(InterceptRuleMatchConfig {
                     argv: Some(ArgvMatcherConfig {
+                        starts_with: None,
                         exact: None,
                         prefix: Some(vec!["push".to_string()]),
                         contains: None,
@@ -882,6 +905,7 @@ mod intercept_tests {
                 args: None,
                 match_config: Some(InterceptRuleMatchConfig {
                     argv: Some(ArgvMatcherConfig {
+                        starts_with: None,
                         exact: Some(vec!["push".to_string(), "--force".to_string()]),
                         prefix: None,
                         contains: None,
@@ -915,16 +939,19 @@ mod intercept_tests {
     fn resolve_intercept_action_empty_argv_predicates_fall_through() {
         for argv_matcher in [
             ArgvMatcherConfig {
+                starts_with: None,
                 exact: Some(Vec::new()),
                 prefix: None,
                 contains: None,
             },
             ArgvMatcherConfig {
+                starts_with: None,
                 exact: None,
                 prefix: Some(Vec::new()),
                 contains: None,
             },
             ArgvMatcherConfig {
+                starts_with: None,
                 exact: None,
                 prefix: None,
                 contains: Some(Vec::new()),
@@ -1083,6 +1110,7 @@ mod intercept_tests {
                     args: None,
                     match_config: Some(InterceptRuleMatchConfig {
                         argv: Some(ArgvMatcherConfig {
+                            starts_with: None,
                             exact: Some(vec!["status".to_string()]),
                             prefix: None,
                             contains: None,
@@ -1117,6 +1145,7 @@ mod intercept_tests {
                     args: None,
                     match_config: Some(InterceptRuleMatchConfig {
                         argv: Some(ArgvMatcherConfig {
+                            starts_with: None,
                             exact: Some(vec!["status".to_string()]),
                             prefix: None,
                             contains: None,
@@ -1231,6 +1260,7 @@ mod intercept_tests {
             default: PolicyDecisionConfig::Decision(PolicyDecision::Deny),
             deny: vec![InvocationRuleConfig {
                 argv: Some(ArgvMatcherConfig {
+                    starts_with: None,
                     prefix: Some(vec!["apply".to_string()]),
                     exact: None,
                     contains: None,
@@ -1242,6 +1272,7 @@ mod intercept_tests {
             }],
             allow: vec![InvocationRuleConfig {
                 argv: Some(ArgvMatcherConfig {
+                    starts_with: None,
                     prefix: Some(vec!["apply".to_string(), "-refresh-only".to_string()]),
                     exact: None,
                     contains: None,
@@ -1270,6 +1301,84 @@ mod intercept_tests {
     }
 
     #[test]
+    fn invocation_policy_matches_argv_starts_with_window() -> nono::Result<()> {
+        let policy = InvocationPolicyConfig {
+            default: PolicyDecisionConfig::Decision(PolicyDecision::Deny),
+            allow: vec![InvocationRuleConfig {
+                argv: Some(ArgvMatcherConfig {
+                    starts_with: Some(vec!["host".to_string(), "run ".to_string()]),
+                    exact: None,
+                    prefix: None,
+                    contains: None,
+                }),
+                env: BTreeMap::new(),
+                backend: None,
+                reason: None,
+                timeout_secs: None,
+            }],
+            deny: Vec::new(),
+            approve: Vec::new(),
+        };
+        let argv = |last: &str| {
+            vec![
+                b"tool".to_vec(),
+                b"-v".to_vec(),
+                b"host".to_vec(),
+                last.as_bytes().to_vec(),
+            ]
+        };
+
+        assert_eq!(
+            evaluate_invocation_policy(&policy, &argv("run 'a/b'"), &[])?,
+            InvocationPolicyOutcome::Allow
+        );
+        assert!(matches!(
+            evaluate_invocation_policy(&policy, &argv("runx 'a/b'"), &[])?,
+            InvocationPolicyOutcome::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_invocation_policy(&policy, &argv("stop 'a/b'"), &[])?,
+            InvocationPolicyOutcome::Deny { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_intercept_action_matches_argv_starts_with_predicate() {
+        let config = CommandPolicyConfig {
+            intercept: vec![InterceptRuleConfig {
+                args: None,
+                match_config: Some(InterceptRuleMatchConfig {
+                    argv: Some(ArgvMatcherConfig {
+                        starts_with: Some(vec!["--output=".to_string()]),
+                        exact: None,
+                        prefix: None,
+                        contains: None,
+                    }),
+                    env: BTreeMap::new(),
+                }),
+                action: InterceptActionConfig::Approve { timeout_secs: None },
+                sandbox: None,
+            }],
+            ..CommandPolicyConfig::default()
+        };
+        let argv = vec![
+            b"tool".to_vec(),
+            b"build".to_vec(),
+            b"--output=/tmp/x".to_vec(),
+        ];
+
+        let resolved = resolve_intercept_action(&config, &argv, empty_intercept_env)
+            .expect("resolve intercept");
+
+        assert_eq!(resolved.rule_label(), "intercept[0].match");
+        assert!(matches!(
+            resolved.action,
+            InterceptActionConfig::Approve { .. }
+        ));
+    }
+
+    #[test]
     fn invocation_policy_matches_env_and_contains_argv() -> nono::Result<()> {
         let mut env_match = BTreeMap::new();
         env_match.insert(
@@ -1283,6 +1392,7 @@ mod intercept_tests {
             default: PolicyDecisionConfig::Decision(PolicyDecision::Deny),
             allow: vec![InvocationRuleConfig {
                 argv: Some(ArgvMatcherConfig {
+                    starts_with: None,
                     contains: Some(vec!["--repo".to_string(), "acme/widget".to_string()]),
                     exact: None,
                     prefix: None,

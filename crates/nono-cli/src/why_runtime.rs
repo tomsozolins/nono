@@ -1390,6 +1390,7 @@ mod tests {
                                 default: PolicyDecisionConfig::Decision(PolicyDecision::Deny),
                                 deny: vec![InvocationRuleConfig {
                                     argv: Some(ArgvMatcherConfig {
+                                        starts_with: None,
                                         prefix: Some(vec![
                                             "issue".to_string(),
                                             "comment".to_string(),
@@ -1408,6 +1409,7 @@ mod tests {
                                 approve: vec![],
                                 allow: vec![InvocationRuleConfig {
                                     argv: Some(ArgvMatcherConfig {
+                                        starts_with: None,
                                         prefix: Some(vec!["issue".to_string(), "view".to_string()]),
                                         exact: None,
                                         contains: None,

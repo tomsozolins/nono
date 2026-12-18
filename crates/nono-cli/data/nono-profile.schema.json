@@ -2293,6 +2293,10 @@
         "contains": {
           "type": "array",
           "items": { "type": "string" }
+        },
+        "starts_with": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
         }
       }
     },
@@ -2303,19 +2307,41 @@
         {
           "required": ["exact"],
           "not": {
-            "anyOf": [{ "required": ["prefix"] }, { "required": ["contains"] }]
+            "anyOf": [
+              { "required": ["prefix"] },
+              { "required": ["contains"] },
+              { "required": ["starts_with"] }
+            ]
           }
         },
         {
           "required": ["prefix"],
           "not": {
-            "anyOf": [{ "required": ["exact"] }, { "required": ["contains"] }]
+            "anyOf": [
+              { "required": ["exact"] },
+              { "required": ["contains"] },
+              { "required": ["starts_with"] }
+            ]
           }
         },
         {
           "required": ["contains"],
           "not": {
-            "anyOf": [{ "required": ["exact"] }, { "required": ["prefix"] }]
+            "anyOf": [
+              { "required": ["exact"] },
+              { "required": ["prefix"] },
+              { "required": ["starts_with"] }
+            ]
+          }
+        },
+        {
+          "required": ["starts_with"],
+          "not": {
+            "anyOf": [
+              { "required": ["exact"] },
+              { "required": ["prefix"] },
+              { "required": ["contains"] }
+            ]
           }
         }
       ],
@@ -2334,6 +2360,11 @@
           "type": "array",
           "minItems": 1,
           "items": { "type": "string" }
+        },
+        "starts_with": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
         }
       }
     },
