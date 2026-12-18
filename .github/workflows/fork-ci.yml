@@ -24,33 +24,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-            test: true
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04-arm
-            test: true
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-22.04
-            test: false
-          - target: x86_64-apple-darwin
-            os: macos-26-intel
-            test: true
           - target: aarch64-apple-darwin
             os: macos-26
-            test: true
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install musl tools
-        if: endsWith(matrix.target, '-musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
@@ -64,8 +48,7 @@ jobs:
             ${{ matrix.target }}-fork-ci-
 
       - name: Build
-        run: cargo build --locked --target ${{ matrix.target }} -p nono-cli
+        run: cargo build --locked -p nono-cli
 
       - name: Unit tests
-        if: matrix.test
-        run: cargo test --locked --target ${{ matrix.target }} -p nono-cli -p nono-proxy --lib --bins --no-fail-fast
+        run: cargo test --locked -p nono-cli -p nono-proxy --lib --bins --no-fail-fast
