@@ -4002,7 +4002,12 @@ mod tests {
         sandbox
             .network
             .iter()
-            .flat_map(|network| network.allow_domain.iter().map(crate::profile::AllowDomainEntry::domain))
+            .flat_map(|network| {
+                network
+                    .allow_domain
+                    .iter()
+                    .map(crate::profile::AllowDomainEntry::domain)
+            })
             .collect()
     }
 

@@ -1166,7 +1166,10 @@ impl CommandNetworkConfig {
     fn merge_child(&self, child: &Self) -> Self {
         Self {
             allow_all: self.allow_all || child.allow_all,
-            allow_domain: crate::profile::merge_allow_domain(&self.allow_domain, &child.allow_domain),
+            allow_domain: crate::profile::merge_allow_domain(
+                &self.allow_domain,
+                &child.allow_domain,
+            ),
             tcp_connect_ports: dedup_append(&self.tcp_connect_ports, &child.tcp_connect_ports),
             tcp_bind_ports: dedup_append(&self.tcp_bind_ports, &child.tcp_bind_ports),
             open_port: dedup_append(&self.open_port, &child.open_port),
@@ -4465,7 +4468,9 @@ mod tests {
         if let Some(git) = config.commands.get_mut("git") {
             git.sandbox = Some(CommandSandboxConfig {
                 network: Some(CommandNetworkConfig {
-                    allow_domain: vec![crate::profile::AllowDomainEntry::Plain("api.openai.com".to_string())],
+                    allow_domain: vec![crate::profile::AllowDomainEntry::Plain(
+                        "api.openai.com".to_string(),
+                    )],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -4544,7 +4549,9 @@ mod tests {
                 "git".to_string(),
                 CommandFromConfig::Policy(Box::new(CommandSandboxConfig {
                     network: Some(CommandNetworkConfig {
-                        allow_domain: vec![crate::profile::AllowDomainEntry::Plain("api.openai.com".to_string())],
+                        allow_domain: vec![crate::profile::AllowDomainEntry::Plain(
+                            "api.openai.com".to_string(),
+                        )],
                         ..Default::default()
                     }),
                     ..Default::default()
