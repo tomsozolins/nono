@@ -989,6 +989,389 @@ fn build_base_root_store() -> rustls::RootCertStore {
     store
 }
 
+/// `tls_ca` prefix: trust the cluster CAs of this kubeconfig, not a PEM file.
+const KUBECONFIG_CA_PREFIX: &str = "kubeconfig:";
+/// As `kubeconfig:`. Also trust the CA that a caller's `KUBECONFIG` file gives
+/// for a host, for that host only.
+const KUBECONFIG_ENV_CA_PREFIX: &str = "kubeconfig+env:";
+
+const MAX_SESSION_KUBECONFIGS: usize = 32;
+const MAX_SESSION_KUBECONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Kubeconfig files that the `KUBECONFIG` of mediated commands named in this process.
+static SESSION_KUBECONFIGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Record the files of a caller's `KUBECONFIG` value for `kubeconfig+env:` routes.
+/// The value is a colon-separated list. A relative path is relative to `cwd`.
+pub fn note_session_kubeconfig(value: &str, cwd: &std::path::Path) {
+    note_kubeconfig_paths(&SESSION_KUBECONFIGS, value, cwd);
+}
+
+/// The files that `note_session_kubeconfig` recorded.
+pub fn session_kubeconfigs() -> Vec<String> {
+    SESSION_KUBECONFIGS
+        .lock()
+        .map(|paths| paths.clone())
+        .unwrap_or_default()
+}
+
+fn note_kubeconfig_paths(
+    registry: &std::sync::Mutex<Vec<String>>,
+    value: &str,
+    cwd: &std::path::Path,
+) {
+    let Ok(mut paths) = registry.lock() else {
+        return;
+    };
+    for part in value.split(':').filter(|part| !part.is_empty()) {
+        let path = cwd.join(part).to_string_lossy().into_owned();
+        if paths.contains(&path) {
+            continue;
+        }
+        if paths.len() >= MAX_SESSION_KUBECONFIGS {
+            tracing::warn!("kubeconfig: too many KUBECONFIG files, ignoring '{path}'");
+            return;
+        }
+        paths.push(path);
+    }
+}
+
+/// Values of `key` in a kubeconfig (YAML or JSON). Comment lines are ignored.
+/// A key scan, not a YAML parse: nono-proxy has no YAML dependency.
+fn kubeconfig_values<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(key) {
+        let at = from + found;
+        from = at + key.len();
+        let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+        if text[line_start..at].trim_start().starts_with('#') {
+            continue;
+        }
+        // `server` must not match inside `tls-server-name`.
+        let inside_word = text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if inside_word {
+            continue;
+        }
+        let after_key = text[from..]
+            .trim_start_matches(['"', '\''])
+            .trim_start_matches([' ', '\t']);
+        let Some(value) = after_key.strip_prefix(':') else {
+            continue;
+        };
+        let value = value.trim_start_matches([' ', '\t', '"', '\'']);
+        let end = value
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
+            .unwrap_or(value.len());
+        values.push(&value[..end]);
+    }
+    values
+}
+
+fn decode_kubeconfig_ca(value: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    match base64::engine::general_purpose::STANDARD.decode(value) {
+        Ok(pem) => Some(pem),
+        Err(e) => {
+            tracing::warn!("kubeconfig: skipping undecodable cluster CA: {e}");
+            None
+        }
+    }
+}
+
+/// Decoded `certificate-authority-data` values of a kubeconfig.
+fn kubeconfig_ca_pems(text: &str) -> Vec<Vec<u8>> {
+    kubeconfig_values(text, "certificate-authority-data")
+        .into_iter()
+        .filter_map(decode_kubeconfig_ca)
+        .collect()
+}
+
+/// Lowercase DNS host of an `https://host[:port][/path]` URL.
+fn kubeconfig_server_host(server: &str) -> Option<String> {
+    let rest = server.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    };
+    (!host.is_empty() && !host.contains(['@', ':', '[', ']'])).then(|| host.to_ascii_lowercase())
+}
+
+/// Hosts of all `server` values of a kubeconfig.
+fn kubeconfig_server_hosts(text: &str) -> Vec<String> {
+    kubeconfig_values(text, "server")
+        .into_iter()
+        .filter_map(kubeconfig_server_host)
+        .collect()
+}
+
+/// `(host, CA PEM)` of each cluster entry of a block-style YAML kubeconfig.
+fn kubeconfig_cluster_cas(text: &str) -> Vec<(String, Vec<u8>)> {
+    fn flush(
+        current: &mut Option<(Option<String>, Option<Vec<u8>>)>,
+        clusters: &mut Vec<(String, Vec<u8>)>,
+    ) {
+        if let Some((Some(host), Some(pem))) = current.take() {
+            clusters.push((host, pem));
+        }
+    }
+    fn scalar(value: &str) -> &str {
+        value.trim().trim_matches(['"', '\''])
+    }
+
+    let mut clusters = Vec::new();
+    let mut current = None;
+    for line in text.lines() {
+        let item = line.trim_start();
+        if item.is_empty() || item.starts_with('#') {
+            continue;
+        }
+        let top_level = !line.starts_with([' ', '\t', '-']);
+        let item = item.strip_prefix("- ").unwrap_or(item).trim_start();
+        if top_level || item.starts_with("cluster:") {
+            flush(&mut current, &mut clusters);
+            if item.starts_with("cluster:") {
+                current = Some((None, None));
+            }
+            continue;
+        }
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        if let Some(value) = item.strip_prefix("server:") {
+            entry.0 = kubeconfig_server_host(scalar(value));
+        } else if let Some(value) = item.strip_prefix("certificate-authority-data:") {
+            entry.1 = decode_kubeconfig_ca(scalar(value));
+        }
+    }
+    flush(&mut current, &mut clusters);
+    clusters
+}
+
+/// Add the certificates of each PEM into `root_store`. An invalid one is skipped.
+fn add_ca_pems_to_store(root_store: &mut rustls::RootCertStore, pems: &[Vec<u8>], source: &str) {
+    for pem in pems {
+        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem) {
+            let added = cert
+                .map_err(|e| e.to_string())
+                .and_then(|cert| root_store.add(cert).map_err(|e| e.to_string()));
+            if let Err(e) = added {
+                tracing::warn!("kubeconfig '{source}': skipping invalid cluster CA: {e}");
+            }
+        }
+    }
+}
+
+/// Text of a caller's kubeconfig. `None` unless it is a regular file of a sane size.
+fn read_session_kubeconfig(path: &str) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SESSION_KUBECONFIG_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Size and modification time of a file. `None` when it has no metadata.
+type FileStamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+/// What the kubeconfig of a route gives: a verifier for its CAs, and its hosts.
+#[derive(Debug)]
+struct KubeconfigTrust {
+    verifier: Option<Arc<rustls::client::WebPkiServerVerifier>>,
+    hosts: Vec<String>,
+}
+
+/// Upstream certificate verifier for `tls_ca = "kubeconfig:<path>"`.
+///
+/// Trusts the base roots plus the cluster CAs of the kubeconfig. It reads the
+/// kubeconfig again when the size or modification time of the file changes.
+/// With `session`, a host that the kubeconfig does not name can also verify
+/// against the CA that a caller's `KUBECONFIG` file gives for that host.
+#[derive(Debug)]
+struct KubeconfigCaVerifier {
+    base: rustls::RootCertStore,
+    path: String,
+    session: Option<&'static std::sync::Mutex<Vec<String>>>,
+    cached: std::sync::Mutex<Option<(FileStamp, Arc<KubeconfigTrust>)>>,
+}
+
+impl KubeconfigCaVerifier {
+    fn new(
+        base: rustls::RootCertStore,
+        path: &str,
+        session: Option<&'static std::sync::Mutex<Vec<String>>>,
+    ) -> Self {
+        Self {
+            base,
+            path: path.to_string(),
+            session,
+            cached: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn webpki(
+        roots: rustls::RootCertStore,
+    ) -> std::result::Result<Arc<rustls::client::WebPkiServerVerifier>, rustls::Error> {
+        rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .build()
+        .map_err(|e| rustls::Error::General(format!("kubeconfig CA verifier: {e}")))
+    }
+
+    /// The trust of the kubeconfig as it is now. Every error fails the handshake.
+    fn current(&self) -> std::result::Result<Arc<KubeconfigTrust>, rustls::Error> {
+        let stamp: FileStamp = std::fs::metadata(&self.path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let mut cached = self
+            .cached
+            .lock()
+            .map_err(|_| rustls::Error::General("kubeconfig CA cache is poisoned".to_string()))?;
+        if let Some((cached_stamp, trust)) = cached.as_ref() {
+            if *cached_stamp == stamp {
+                return Ok(Arc::clone(trust));
+            }
+        }
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(rustls::Error::General(format!(
+                    "failed to read kubeconfig '{}': {e}",
+                    self.path
+                )));
+            }
+        };
+        let mut roots = self.base.clone();
+        add_ca_pems_to_store(&mut roots, &kubeconfig_ca_pems(&text), &self.path);
+        let trust = Arc::new(KubeconfigTrust {
+            verifier: if roots.is_empty() {
+                None
+            } else {
+                Some(Self::webpki(roots)?)
+            },
+            hosts: kubeconfig_server_hosts(&text),
+        });
+        *cached = Some((stamp, Arc::clone(&trust)));
+        Ok(trust)
+    }
+
+    /// Roots for `server_name` from the callers' `KUBECONFIG` files: only the CA of
+    /// a cluster entry with this host, and only if the route kubeconfig does not name it.
+    fn session_roots(
+        &self,
+        server_name: &rustls::pki_types::ServerName<'_>,
+        route_hosts: &[String],
+    ) -> Option<rustls::RootCertStore> {
+        let registry = self.session?;
+        let rustls::pki_types::ServerName::DnsName(name) = server_name else {
+            return None;
+        };
+        let host = name.as_ref().to_ascii_lowercase();
+        let paths = registry.lock().ok()?.clone();
+        let mut roots = rustls::RootCertStore::empty();
+        for path in &paths {
+            let Some(text) = read_session_kubeconfig(path) else {
+                continue;
+            };
+            for (cluster_host, pem) in kubeconfig_cluster_cas(&text) {
+                if cluster_host == host {
+                    add_ca_pems_to_store(&mut roots, &[pem], path);
+                }
+            }
+        }
+        if roots.is_empty() {
+            return None;
+        }
+        if route_hosts.contains(&host) {
+            tracing::warn!(
+                "kubeconfig: '{}' and a caller KUBECONFIG name {host} with different CAs; the caller CA is not used",
+                self.path
+            );
+            return None;
+        }
+        Some(roots)
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for KubeconfigCaVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let trust = self.current()?;
+        let result = match &trust.verifier {
+            Some(verifier) => verifier.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            ),
+            None => Err(rustls::Error::General(
+                "kubeconfig: no trusted CA".to_string(),
+            )),
+        };
+        if result.is_ok() {
+            return result;
+        }
+        let Some(roots) = self.session_roots(server_name, &trust.hosts) else {
+            return result;
+        };
+        Self::webpki(roots)?.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// Add PEM CA certificate(s) from `ca_path` into `root_store`.
 pub(crate) fn add_ca_file_to_store(
     root_store: &mut rustls::RootCertStore,
@@ -1037,18 +1420,36 @@ fn build_tls_connector(
     client_cert_path: Option<&str>,
     client_key_path: Option<&str>,
 ) -> Result<(tokio_rustls::TlsConnector, Arc<rustls::ClientConfig>)> {
-    let mut root_store = base_root_store.clone();
-
-    if let Some(ca_path) = ca_path {
-        add_ca_file_to_store(&mut root_store, ca_path)?;
-    }
-
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .map_err(|e| ProxyError::Config(format!("TLS config error: {}", e)))?
-    .with_root_certificates(root_store);
+    .map_err(|e| ProxyError::Config(format!("TLS config error: {}", e)))?;
+
+    let kubeconfig = ca_path.and_then(|ca_path| {
+        if let Some(path) = ca_path.strip_prefix(KUBECONFIG_ENV_CA_PREFIX) {
+            Some((path, Some(&SESSION_KUBECONFIGS)))
+        } else {
+            ca_path.strip_prefix(KUBECONFIG_CA_PREFIX).map(|path| (path, None))
+        }
+    });
+    let builder = match kubeconfig {
+        // Not a weaker check: the verifier is the standard one with a reloaded CA set.
+        Some((path, session)) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(KubeconfigCaVerifier::new(
+                base_root_store.clone(),
+                path,
+                session,
+            ))),
+        None => {
+            let mut root_store = base_root_store.clone();
+            if let Some(ca_path) = ca_path {
+                add_ca_file_to_store(&mut root_store, ca_path)?;
+            }
+            builder.with_root_certificates(root_store)
+        }
+    };
 
     // Add client certificate for mTLS if provided
     let tls_config = match (client_cert_path, client_key_path) {
@@ -2482,6 +2883,307 @@ AAAAMB8GA1UdIwQYMBaAFAAAAAAAAAAAAAAAAAAAAAAAAAAAADAPBgNVHRMBAf8E
 BTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 AAAAAAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 -----END CERTIFICATE-----";
+
+    /// A new CA as PEM, and a leaf certificate that it signed for `host`.
+    fn kubeconfig_test_ca(host: &str) -> (String, rustls::pki_types::CertificateDer<'static>) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = CertificateParams::default();
+        // As on EKS: every cluster CA has the same subject name.
+        ca_params.distinguished_name = rcgen::DistinguishedName::new();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "kubernetes");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf = CertificateParams::new(vec![host.to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        (ca_pem, leaf.der().clone())
+    }
+
+    fn kubeconfig_b64(pem: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(pem)
+    }
+
+    /// Kubeconfig YAML with one cluster for each `(host, CA PEM)`.
+    fn kubeconfig_yaml(clusters: &[(&str, &str)]) -> String {
+        let mut yaml = "apiVersion: v1\nclusters:\n".to_string();
+        for (host, pem) in clusters {
+            yaml.push_str(&format!(
+                "- cluster:\n    certificate-authority-data: {}\n    server: https://{host}\n  name: {host}\n",
+                kubeconfig_b64(pem)
+            ));
+        }
+        yaml + "contexts: []\n"
+    }
+
+    /// Root store that holds only the cluster CAs of a kubeconfig with `content`.
+    fn kubeconfig_roots(content: &str) -> rustls::RootCertStore {
+        let mut roots = rustls::RootCertStore::empty();
+        add_ca_pems_to_store(&mut roots, &kubeconfig_ca_pems(content), "test");
+        roots
+    }
+
+    /// Verifier that trusts only the kubeconfig at `route`, plus the callers' files of `session`.
+    fn kubeconfig_verifier(
+        route: &std::path::Path,
+        session: Option<&[&std::path::Path]>,
+    ) -> KubeconfigCaVerifier {
+        let session = session.map(|paths| {
+            let registry: &'static std::sync::Mutex<Vec<String>> =
+                Box::leak(Box::new(std::sync::Mutex::new(Vec::new())));
+            for path in paths {
+                note_kubeconfig_paths(registry, path.to_str().unwrap(), std::path::Path::new("/"));
+            }
+            registry
+        });
+        KubeconfigCaVerifier::new(
+            rustls::RootCertStore::empty(),
+            route.to_str().unwrap(),
+            session,
+        )
+    }
+
+    fn kubeconfig_verifies(
+        verifier: &KubeconfigCaVerifier,
+        leaf: &rustls::pki_types::CertificateDer<'_>,
+        host: &str,
+    ) -> bool {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{ServerName, UnixTime};
+
+        let name = ServerName::try_from(host.to_string()).unwrap();
+        verifier
+            .verify_server_cert(leaf, &[], &name, &[], UnixTime::now())
+            .is_ok()
+    }
+
+    #[test]
+    fn kubeconfig_ca_trusts_only_the_listed_cluster_cas() {
+        let host = "abc.gr7.eu-central-1.eks.amazonaws.com";
+        let (listed_ca, listed_leaf) = kubeconfig_test_ca(host);
+        let (_other_ca, other_leaf) = kubeconfig_test_ca(host);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, kubeconfig_yaml(&[(host, &listed_ca)])).unwrap();
+        let verifier = kubeconfig_verifier(&path, None);
+
+        assert!(kubeconfig_verifies(&verifier, &listed_leaf, host));
+        // Verification stays on: another CA and another host name are refused.
+        assert!(!kubeconfig_verifies(&verifier, &other_leaf, host));
+        assert!(!kubeconfig_verifies(&verifier, &listed_leaf, "evil.example.com"));
+    }
+
+    #[test]
+    fn kubeconfig_ca_reloads_when_the_kubeconfig_changes() {
+        let host = "abc.yl4.eu-north-1.eks.amazonaws.com";
+        let (old_ca, old_leaf) = kubeconfig_test_ca(host);
+        let (new_ca, new_leaf) = kubeconfig_test_ca(host);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let verifier = kubeconfig_verifier(&path, None);
+
+        // No kubeconfig yet: nothing is trusted.
+        assert!(!kubeconfig_verifies(&verifier, &old_leaf, host));
+
+        std::fs::write(&path, kubeconfig_yaml(&[(host, &old_ca)])).unwrap();
+        assert!(kubeconfig_verifies(&verifier, &old_leaf, host));
+        assert!(!kubeconfig_verifies(&verifier, &new_leaf, host));
+
+        // The cluster was created again with a new CA. The padding changes the size.
+        let padding = format!("# {}\n", "x".repeat(200));
+        std::fs::write(&path, kubeconfig_yaml(&[(host, &new_ca)]) + &padding).unwrap();
+        assert!(kubeconfig_verifies(&verifier, &new_leaf, host));
+        assert!(!kubeconfig_verifies(&verifier, &old_leaf, host));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(!kubeconfig_verifies(&verifier, &new_leaf, host));
+        assert!(!kubeconfig_verifies(&verifier, &old_leaf, host));
+    }
+
+    #[test]
+    fn kubeconfig_ca_session_ca_is_trusted_only_for_its_own_host() {
+        let host = "new.yl4.eu-north-1.eks.amazonaws.com";
+        let other_host = "prod.gr7.eu-central-1.eks.amazonaws.com";
+        let (session_ca, session_leaf) = kubeconfig_test_ca(host);
+        let dir = tempfile::tempdir().unwrap();
+        let route = dir.path().join("home-config");
+        let session = dir.path().join("project-config");
+        std::fs::write(&session, kubeconfig_yaml(&[(host, &session_ca)])).unwrap();
+
+        // Without `+env`, a caller's kubeconfig gives no trust.
+        assert!(!kubeconfig_verifies(&kubeconfig_verifier(&route, None), &session_leaf, host));
+
+        let verifier = kubeconfig_verifier(&route, Some(&[&session]));
+        assert!(kubeconfig_verifies(&verifier, &session_leaf, host));
+        // The session CA is not a general root: its certificate for another host is refused,
+        // also when the file names that host with another CA.
+        let (scoped_ca, wrong_host_leaf) = kubeconfig_test_ca(other_host);
+        let (other_ca, other_leaf) = kubeconfig_test_ca(other_host);
+        std::fs::write(
+            &session,
+            kubeconfig_yaml(&[(host, &scoped_ca), (other_host, &other_ca)]),
+        )
+        .unwrap();
+        assert!(!kubeconfig_verifies(&verifier, &wrong_host_leaf, other_host));
+        assert!(kubeconfig_verifies(&verifier, &other_leaf, other_host));
+        // A host that no cluster entry names gets no session trust.
+        assert!(!kubeconfig_verifies(&verifier, &session_leaf, "unlisted.example.com"));
+    }
+
+    #[test]
+    fn kubeconfig_ca_route_kubeconfig_wins_over_the_session_for_its_hosts() {
+        let host = "prod.gr7.eu-central-1.eks.amazonaws.com";
+        let (home_ca, home_leaf) = kubeconfig_test_ca(host);
+        let (rogue_ca, rogue_leaf) = kubeconfig_test_ca(host);
+        let dir = tempfile::tempdir().unwrap();
+        let route = dir.path().join("home-config");
+        let session = dir.path().join("project-config");
+        std::fs::write(&route, kubeconfig_yaml(&[(host, &home_ca)])).unwrap();
+        std::fs::write(&session, kubeconfig_yaml(&[(host, &rogue_ca)])).unwrap();
+        let verifier = kubeconfig_verifier(&route, Some(&[&session]));
+
+        assert!(kubeconfig_verifies(&verifier, &home_leaf, host));
+        assert!(!kubeconfig_verifies(&verifier, &rogue_leaf, host));
+
+        // The same holds for a stale route entry: the host stays under the route kubeconfig.
+        let (stale_ca, _) = kubeconfig_test_ca(host);
+        std::fs::write(&route, kubeconfig_yaml(&[(host, &stale_ca)]) + "# changed size\n").unwrap();
+        assert!(!kubeconfig_verifies(&verifier, &rogue_leaf, host));
+    }
+
+    #[test]
+    fn kubeconfig_ca_session_kubeconfig_is_read_at_each_handshake() {
+        let host = "new.yl4.eu-north-1.eks.amazonaws.com";
+        let (old_ca, old_leaf) = kubeconfig_test_ca(host);
+        let (new_ca, new_leaf) = kubeconfig_test_ca(host);
+        let dir = tempfile::tempdir().unwrap();
+        let route = dir.path().join("home-config");
+        let session = dir.path().join("project-config");
+        let verifier = kubeconfig_verifier(&route, Some(&[&session]));
+
+        assert!(!kubeconfig_verifies(&verifier, &old_leaf, host));
+        std::fs::write(&session, kubeconfig_yaml(&[(host, &old_ca)])).unwrap();
+        assert!(kubeconfig_verifies(&verifier, &old_leaf, host));
+        std::fs::write(&session, kubeconfig_yaml(&[(host, &new_ca)])).unwrap();
+        assert!(kubeconfig_verifies(&verifier, &new_leaf, host));
+        assert!(!kubeconfig_verifies(&verifier, &old_leaf, host));
+
+        // Not a regular file: ignored.
+        std::fs::remove_file(&session).unwrap();
+        std::fs::create_dir(&session).unwrap();
+        assert!(!kubeconfig_verifies(&verifier, &new_leaf, host));
+    }
+
+    #[test]
+    fn kubeconfig_ca_notes_the_files_of_a_kubeconfig_value() {
+        let registry = std::sync::Mutex::new(Vec::new());
+        let cwd = std::path::Path::new("/work/project");
+        note_kubeconfig_paths(&registry, "kube/a:/abs/b::kube/a", cwd);
+        note_kubeconfig_paths(&registry, "/abs/b", cwd);
+        assert_eq!(
+            *registry.lock().unwrap(),
+            vec!["/work/project/kube/a".to_string(), "/abs/b".to_string()]
+        );
+
+        let many: Vec<String> = (0..MAX_SESSION_KUBECONFIGS + 5)
+            .map(|i| format!("/k/{i}"))
+            .collect();
+        note_kubeconfig_paths(&registry, &many.join(":"), cwd);
+        assert_eq!(registry.lock().unwrap().len(), MAX_SESSION_KUBECONFIGS);
+    }
+
+    #[test]
+    fn kubeconfig_ca_pairs_each_cluster_host_with_its_ca() {
+        let (ca_a, _) = kubeconfig_test_ca("a.example.com");
+        let (ca_b, _) = kubeconfig_test_ca("b.example.com");
+        let text = format!(
+            "clusters:\n- cluster:\n    certificate-authority-data: {a}\n    server: https://A.example.com:443/path\n  name: a\n- name: b\n  cluster:\n    server: \"https://b.example.com\"\n    tls-server-name: other.example.com\n    certificate-authority-data: \"{b}\"\n- cluster:\n    server: https://no-ca.example.com\n  name: c\n- cluster:\n    # server: https://commented.example.com\n    certificate-authority-data: {a}\n    server: http://plain.example.com\n  name: d\nusers:\n- name: u\n  user:\n    server: https://not-a-cluster.example.com\n    certificate-authority-data: {a}\n",
+            a = kubeconfig_b64(&ca_a),
+            b = kubeconfig_b64(&ca_b)
+        );
+        assert_eq!(
+            kubeconfig_cluster_cas(&text),
+            vec![
+                ("a.example.com".to_string(), ca_a.clone().into_bytes()),
+                ("b.example.com".to_string(), ca_b.into_bytes()),
+            ]
+        );
+        assert_eq!(
+            kubeconfig_server_hosts(&text),
+            vec![
+                "a.example.com",
+                "b.example.com",
+                "no-ca.example.com",
+                "not-a-cluster.example.com"
+            ]
+        );
+    }
+
+    #[test]
+    fn kubeconfig_ca_connector_builds_without_the_kubeconfig() {
+        let base = build_base_root_store();
+        for missing in [
+            "kubeconfig:/nonexistent/kube/config",
+            "kubeconfig+env:/nonexistent/kube/config",
+        ] {
+            assert!(build_tls_connector(&base, Some(missing), None, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn kubeconfig_ca_reads_yaml_and_json() {
+        let (ca_a, _leaf_a) = kubeconfig_test_ca("a.example.com");
+        let (ca_b, _leaf_b) = kubeconfig_test_ca("b.example.com");
+        let yaml = kubeconfig_yaml(&[("a.example.com", &ca_a), ("b.example.com", &ca_b)]);
+        assert_eq!(kubeconfig_roots(&yaml).len(), 2);
+
+        let json = format!(
+            "{{\"clusters\":[{{\"cluster\":{{\"certificate-authority-data\":\"{}\",\"server\":\"https://b.example.com\"}},\"name\":\"b\"}}]}}",
+            kubeconfig_b64(&ca_b)
+        );
+        assert_eq!(kubeconfig_roots(&json).len(), 1);
+        assert_eq!(kubeconfig_server_hosts(&json), vec!["b.example.com"]);
+    }
+
+    #[test]
+    fn kubeconfig_ca_adds_nothing_without_a_usable_ca() {
+        let (ca, _leaf) = kubeconfig_test_ca("a.example.com");
+        let b64 = kubeconfig_b64(&ca);
+        for content in [
+            String::new(),
+            "clusters:\n- cluster:\n    server: https://a.example.com\n  name: a\n".to_string(),
+            "clusters:\n- cluster:\n    certificate-authority-data: %%%\n".to_string(),
+            format!(
+                "clusters:\n- cluster:\n    certificate-authority-data: {}\n",
+                kubeconfig_b64("not a certificate")
+            ),
+            format!("clusters:\n- cluster:\n    # certificate-authority-data: {b64}\n"),
+            format!("clusters:\n- cluster:\n    certificate-authority: {b64}\n"),
+        ] {
+            assert!(kubeconfig_roots(&content).is_empty(), "{content}");
+        }
+    }
+
+    #[test]
+    fn kubeconfig_ca_skips_an_invalid_entry_and_keeps_the_valid_one() {
+        let (ca, _leaf) = kubeconfig_test_ca("a.example.com");
+        let roots = kubeconfig_roots(&format!(
+            "clusters:\n- cluster:\n    certificate-authority-data: %%%\n- cluster:\n    certificate-authority-data: {}\n",
+            kubeconfig_b64(&ca)
+        ));
+        assert_eq!(roots.len(), 1);
+    }
 
     #[test]
     fn test_build_tls_connector_with_valid_ca() {

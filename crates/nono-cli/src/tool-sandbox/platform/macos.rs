@@ -3080,6 +3080,16 @@ fn build_child_launch_spec(
 /// the command's own binary, false for `exec` helpers. The fs-read cap, exec-gate, executable shape baseline, and identity
 /// expectations are all bound to `binary`, while network/credentials/proxy/fs/env
 /// come from `policy`.
+/// Tell the proxy which kubeconfig files the caller's `KUBECONFIG` names, for
+/// routes with `tls_ca = "kubeconfig+env:<path>"`.
+fn note_caller_kubeconfig(request: &ToolSandboxShimRequest, cwd: &Path) {
+    for entry in &request.env {
+        if let Some((b"KUBECONFIG", value)) = split_env_entry(entry) {
+            nono_proxy::route::note_session_kubeconfig(&String::from_utf8_lossy(value), cwd);
+        }
+    }
+}
+
 fn build_child_launch_spec_for_binary(
     state: &ToolSandboxState,
     request: &ToolSandboxShimRequest,
@@ -3107,6 +3117,7 @@ fn build_child_launch_spec_for_binary(
         &state.outer_caps,
         &state.deny_paths,
     )?;
+    note_caller_kubeconfig(request, &cwd);
     let mut caps = build_child_caps(state, binary, policy, request, &cwd, context.proxy_scope)?;
     caps.deduplicate();
 
@@ -5844,6 +5855,18 @@ mod tests {
             cwd: b"/tmp".to_vec(),
             stdio_tty: [false; 3],
         }
+    }
+
+    #[test]
+    fn note_caller_kubeconfig_gives_the_kubeconfig_files_to_the_proxy() {
+        let request = request_with_env(vec![
+            b"OTHER=x".to_vec(),
+            b"KUBECONFIG=kube/hook-test-a:/abs/hook-test-b".to_vec(),
+        ]);
+        note_caller_kubeconfig(&request, Path::new("/work/project"));
+        let noted = nono_proxy::route::session_kubeconfigs();
+        assert!(noted.contains(&"/work/project/kube/hook-test-a".to_string()));
+        assert!(noted.contains(&"/abs/hook-test-b".to_string()));
     }
 
     #[test]
