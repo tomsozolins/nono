@@ -1430,7 +1430,9 @@ fn build_tls_connector(
         if let Some(path) = ca_path.strip_prefix(KUBECONFIG_ENV_CA_PREFIX) {
             Some((path, Some(&SESSION_KUBECONFIGS)))
         } else {
-            ca_path.strip_prefix(KUBECONFIG_CA_PREFIX).map(|path| (path, None))
+            ca_path
+                .strip_prefix(KUBECONFIG_CA_PREFIX)
+                .map(|path| (path, None))
         }
     });
     let builder = match kubeconfig {
@@ -2981,7 +2983,11 @@ AAAAAAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
         assert!(kubeconfig_verifies(&verifier, &listed_leaf, host));
         // Verification stays on: another CA and another host name are refused.
         assert!(!kubeconfig_verifies(&verifier, &other_leaf, host));
-        assert!(!kubeconfig_verifies(&verifier, &listed_leaf, "evil.example.com"));
+        assert!(!kubeconfig_verifies(
+            &verifier,
+            &listed_leaf,
+            "evil.example.com"
+        ));
     }
 
     #[test]
@@ -3022,7 +3028,11 @@ AAAAAAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
         std::fs::write(&session, kubeconfig_yaml(&[(host, &session_ca)])).unwrap();
 
         // Without `+env`, a caller's kubeconfig gives no trust.
-        assert!(!kubeconfig_verifies(&kubeconfig_verifier(&route, None), &session_leaf, host));
+        assert!(!kubeconfig_verifies(
+            &kubeconfig_verifier(&route, None),
+            &session_leaf,
+            host
+        ));
 
         let verifier = kubeconfig_verifier(&route, Some(&[&session]));
         assert!(kubeconfig_verifies(&verifier, &session_leaf, host));
@@ -3035,10 +3045,18 @@ AAAAAAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
             kubeconfig_yaml(&[(host, &scoped_ca), (other_host, &other_ca)]),
         )
         .unwrap();
-        assert!(!kubeconfig_verifies(&verifier, &wrong_host_leaf, other_host));
+        assert!(!kubeconfig_verifies(
+            &verifier,
+            &wrong_host_leaf,
+            other_host
+        ));
         assert!(kubeconfig_verifies(&verifier, &other_leaf, other_host));
         // A host that no cluster entry names gets no session trust.
-        assert!(!kubeconfig_verifies(&verifier, &session_leaf, "unlisted.example.com"));
+        assert!(!kubeconfig_verifies(
+            &verifier,
+            &session_leaf,
+            "unlisted.example.com"
+        ));
     }
 
     #[test]
@@ -3058,7 +3076,11 @@ AAAAAAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
         // The same holds for a stale route entry: the host stays under the route kubeconfig.
         let (stale_ca, _) = kubeconfig_test_ca(host);
-        std::fs::write(&route, kubeconfig_yaml(&[(host, &stale_ca)]) + "# changed size\n").unwrap();
+        std::fs::write(
+            &route,
+            kubeconfig_yaml(&[(host, &stale_ca)]) + "# changed size\n",
+        )
+        .unwrap();
         assert!(!kubeconfig_verifies(&verifier, &rogue_leaf, host));
     }
 
