@@ -2,6 +2,8 @@ name: Fork CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -13,8 +15,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  # The handoff tests compare code-signing hashes; arm64 links are ad-hoc signed, Intel ones not by default.
-  CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: -C link-arg=-Wl,-adhoc_codesign
 
 jobs:
   test:
@@ -24,10 +24,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # TODO: Go back to aarch64-apple-darwin on macos-26 when GitHub's arm64 macOS
-          # runners stop being cancelled for capacity: https://github.com/orgs/community/discussions/212075
-          - target: x86_64-apple-darwin
-            os: macos-26-intel
+          - target: aarch64-apple-darwin
+            os: macos-15
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
     steps:
