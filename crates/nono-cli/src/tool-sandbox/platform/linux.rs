@@ -6423,9 +6423,7 @@ mod tests {
         // callback listener can bind. Singles are widened to [port, port].
         let policy = CommandSandboxConfig {
             network: Some(crate::command_policy::CommandNetworkConfig {
-                allow_domain: vec![crate::profile::AllowDomainEntry::Plain(
-                    "example.com".to_string(),
-                )],
+                allow_domain: vec!["example.com".to_string()],
                 open_port: vec![8250],
                 open_port_range: vec![[8251, 8255]],
                 ..Default::default()

@@ -2484,13 +2484,13 @@
         },
         "allow_domain": {
           "type": "array",
-          "items": {
-            "oneOf": [
-              { "type": "string" },
-              { "$ref": "#/$defs/AllowDomainWithEndpoints" }
-            ]
-          },
-          "description": "Hostname egress allow-list. Valid only with an enforceable nono proxy/helper mode. An entry with endpoint rules is TLS-intercepted by the command proxy."
+          "items": { "type": "string" },
+          "description": "Hostname egress allow-list. Valid only with an enforceable nono proxy/helper mode."
+        },
+        "endpoint_policies": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AllowDomainWithEndpoints" },
+          "description": "Endpoint rules for hosts that allow_domain also lists. The command proxy TLS-intercepts these hosts and applies the rules."
         },
         "tcp_connect_ports": {
           "type": "array",

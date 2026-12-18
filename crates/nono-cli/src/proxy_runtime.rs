@@ -2959,14 +2959,8 @@ fn reject_command_access_to_capture_hosts(
     scope: &str,
 ) -> Result<()> {
     let network = sandbox.network.as_ref();
-    let filter = network.map(|network| {
-        let hosts: Vec<String> = network
-            .allow_domain
-            .iter()
-            .map(|entry| entry.domain().to_string())
-            .collect();
-        nono_proxy::filter::ProxyFilter::new_strict(&hosts)
-    });
+    let filter =
+        network.map(|network| nono_proxy::filter::ProxyFilter::new_strict(&network.allow_domain));
     let loopback_ranges: Vec<(u16, u16)> = network
         .map(|network| {
             network
@@ -3555,17 +3549,17 @@ fn start_command_scoped_proxies(
         let mut retained = base.clone();
         retain_scoped_proxy_routes(&mut retained, &credential_names);
         reject_command_access_to_capture_hosts(&capture_hosts, sandbox, &retained.routes, &scope)?;
+        let endpoint_routes = command_endpoint_routes(sandbox)?;
         if !requires_command_scoped_proxy(sandbox, &credential_names) {
             continue;
         }
         let mut config = base.clone();
         config.bind_port = 0;
-        let (allowed_hosts, endpoint_routes) = match sandbox.network.as_ref() {
-            Some(network) if network.allow_all => (vec!["*".to_string()], Vec::new()),
-            Some(network) => command_allow_domain_routes(&network.allow_domain)?,
-            None => (Vec::new(), Vec::new()),
+        config.allowed_hosts = match sandbox.network.as_ref() {
+            Some(network) if network.allow_all => vec!["*".to_string()],
+            Some(network) => network.allow_domain.clone(),
+            None => Vec::new(),
         };
-        config.allowed_hosts = allowed_hosts;
         config.strict_filter = true;
         retain_scoped_proxy_routes(&mut config, &credential_names);
         config.routes.extend(endpoint_routes);
@@ -3607,37 +3601,6 @@ fn start_command_scoped_proxies(
     Ok((envs, handles))
 }
 
-/// Split a command sandbox's `allow_domain` into hosts for the filter and
-/// TLS-intercepted `_ep_` routes for entries with endpoint rules.
-fn command_allow_domain_routes(
-    entries: &[crate::profile::AllowDomainEntry],
-) -> Result<(Vec<String>, Vec<nono_proxy::config::RouteConfig>)> {
-    let (restricted, plain): (Vec<_>, Vec<_>) = entries
-        .iter()
-        .cloned()
-        .partition(crate::profile::AllowDomainEntry::has_endpoint_restrictions);
-    let mut hosts: Vec<String> = plain
-        .iter()
-        .map(|entry| entry.domain().to_string())
-        .collect();
-    if restricted.is_empty() {
-        return Ok((hosts, Vec::new()));
-    }
-    let net_policy = network_policy::load_network_policy(
-        crate::config::embedded::embedded_network_policy_json(),
-    )?;
-    let (_, routes) = network_policy::partition_allow_domain(&net_policy, &restricted)?;
-    for route in &routes {
-        let host = route
-            .upstream
-            .strip_prefix("https://")
-            .or_else(|| route.upstream.strip_prefix("http://"))
-            .unwrap_or(&route.upstream);
-        hosts.push(host.to_string());
-    }
-    Ok((hosts, routes))
-}
-
 fn validate_scoped_proxy_env(vars: &[(String, String)], scope: &str) -> Result<()> {
     let mut names = BTreeSet::new();
     for (name, _) in vars {
@@ -3659,6 +3622,36 @@ fn scoped_proxy_credential_names<'a>(
         .into_iter()
         .filter(|name| proxy.tool_sandbox_proxy_credentials.contains(*name) && seen.insert(*name))
         .collect()
+}
+
+/// TLS-intercepted `_ep_` routes for the `endpoint_policies` of a command sandbox.
+fn command_endpoint_routes(
+    sandbox: &crate::command_policy::CommandSandboxConfig,
+) -> Result<Vec<nono_proxy::config::RouteConfig>> {
+    let Some(network) = sandbox
+        .network
+        .as_ref()
+        .filter(|network| !network.endpoint_policies.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    if network.allow_all {
+        return Err(NonoError::ConfigParse(
+            "command network endpoint_policies cannot be combined with allow_all".to_string(),
+        ));
+    }
+    for entry in &network.endpoint_policies {
+        crate::command_policy::command_endpoint_policy_entry(entry, &network.allow_domain)
+            .map_err(|err| {
+                NonoError::ConfigParse(format!("command network endpoint_policies: {err}"))
+            })?;
+    }
+    let net_policy = network_policy::load_network_policy(
+        crate::config::embedded::embedded_network_policy_json(),
+    )?;
+    let (_, routes) =
+        network_policy::partition_allow_domain(&net_policy, &network.endpoint_policies)?;
+    Ok(routes)
 }
 
 fn requires_command_scoped_proxy(
@@ -3991,7 +3984,7 @@ mod tests {
     fn domain_sandbox(domain: &str) -> CommandSandboxConfig {
         CommandSandboxConfig {
             network: Some(CommandNetworkConfig {
-                allow_domain: vec![crate::profile::AllowDomainEntry::Plain(domain.to_string())],
+                allow_domain: vec![domain.to_string()],
                 ..CommandNetworkConfig::default()
             }),
             ..CommandSandboxConfig::default()
@@ -4002,33 +3995,28 @@ mod tests {
         sandbox
             .network
             .iter()
-            .flat_map(|network| {
-                network
-                    .allow_domain
-                    .iter()
-                    .map(crate::profile::AllowDomainEntry::domain)
-            })
+            .flat_map(|network| network.allow_domain.iter().map(String::as_str))
             .collect()
     }
 
     #[test]
-    fn command_allow_domain_endpoint_policy_becomes_intercepted_route() {
-        let entries: Vec<crate::profile::AllowDomainEntry> =
-            serde_json::from_value(serde_json::json!([
-                "example.com",
-                {
+    fn command_endpoint_policies_become_intercepted_routes() {
+        let sandbox: CommandSandboxConfig = serde_json::from_value(serde_json::json!({
+            "network": {
+                "allow_domain": ["example.com", "git.example.com"],
+                "endpoint_policies": [{
                     "domain": "git.example.com",
                     "endpoint_policy": {
                         "default": { "decision": "approve" },
                         "allow": [{ "method": "GET", "path": "/**" }]
                     }
-                }
-            ]))
-            .expect("allow_domain entries");
+                }]
+            }
+        }))
+        .expect("command sandbox");
 
-        let (hosts, routes) = command_allow_domain_routes(&entries).expect("routes");
+        let routes = command_endpoint_routes(&sandbox).expect("routes");
 
-        assert_eq!(hosts, vec!["example.com", "git.example.com"]);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].prefix, "_ep_git.example.com");
         assert_eq!(routes[0].upstream, "https://git.example.com");
@@ -4039,6 +4027,30 @@ mod tests {
             nono_proxy::config::EndpointPolicyDecision::Approve
         );
         assert_eq!(policy.allow.len(), 1);
+        assert!(
+            command_endpoint_routes(&domain_sandbox("example.com"))
+                .expect("no routes")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn command_endpoint_policies_fail_closed_without_an_allowed_host() {
+        for network in [
+            serde_json::json!({
+                "allow_domain": ["example.com"],
+                "endpoint_policies": [{ "domain": "git.example.com", "endpoint_policy": { "allow": [] } }]
+            }),
+            serde_json::json!({
+                "allow_all": true,
+                "endpoint_policies": [{ "domain": "git.example.com", "endpoint_policy": { "allow": [] } }]
+            }),
+        ] {
+            let sandbox: CommandSandboxConfig =
+                serde_json::from_value(serde_json::json!({ "network": network }))
+                    .expect("command sandbox");
+            assert!(command_endpoint_routes(&sandbox).is_err());
+        }
     }
 
     #[test]
@@ -6989,18 +7001,7 @@ mod tests {
             ..CommandSandboxConfig::default()
         };
         let domains = |hosts: &[&str]| CommandNetworkConfig {
-            allow_domain: hosts
-                .iter()
-                .map(|host| crate::profile::AllowDomainEntry::Plain(host.to_string()))
-                .collect(),
-            ..CommandNetworkConfig::default()
-        };
-        let policed = |host: &str| CommandNetworkConfig {
-            allow_domain: vec![crate::profile::AllowDomainEntry::WithEndpoints {
-                domain: host.to_string(),
-                endpoints: Vec::new(),
-                endpoint_policy: Some(crate::profile::AllowDomainEndpointPolicy::default()),
-            }],
+            allow_domain: hosts.iter().map(|host| host.to_string()).collect(),
             ..CommandNetworkConfig::default()
         };
         for narrow_network in [true, false] {
@@ -7041,7 +7042,6 @@ mod tests {
                 direct,
                 check(domains(&["*"]), &[]),
                 check(domains(&["auth.openai.com"]), &[]),
-                check(policed("auth.openai.com"), &[]),
                 check(domains(&["*.openai.com"]), &[]),
                 check(
                     CommandNetworkConfig {

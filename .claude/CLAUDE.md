@@ -21,4 +21,4 @@ Each patch is one PR in this fork. Its PR description gives the purpose and the 
 | https://github.com/tomsozolins/nono/pull/7 | WebSocket `upgrades` on custom credential routes | https://github.com/nolabs-ai/nono/pull/2451 | a nono release includes upstream PR 2451 |
 | https://github.com/tomsozolins/nono/pull/8 | `upgrades` on command policy credentials (stacked on #7) | https://github.com/nolabs-ai/nono/issues/2396 | nono supports `upgrades` on command policy credentials |
 | https://github.com/tomsozolins/nono/pull/9 | `starts_with` argv matcher | - | nono can match a part of an argv token |
-| https://github.com/tomsozolins/nono/pull/10 | `{domain, endpoint_policy}` entries in command sandbox `network.allow_domain` | - | nono supports endpoint policies in command sandbox networks |
+| https://github.com/tomsozolins/nono/pull/10 | `network.endpoint_policies` in command sandboxes: `{domain, endpoint_policy}` for hosts of `allow_domain` | - | nono supports endpoint policies in command sandbox networks |

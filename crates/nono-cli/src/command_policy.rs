@@ -1145,9 +1145,8 @@ pub enum ResourceFallbackConfig {
 pub struct CommandNetworkConfig {
     #[serde(default)]
     pub allow_all: bool,
-    /// Plain hosts, or `{domain, endpoint_policy}` entries as in the profile `network`.
     #[serde(default)]
-    pub allow_domain: Vec<crate::profile::AllowDomainEntry>,
+    pub allow_domain: Vec<String>,
     #[serde(default)]
     pub tcp_connect_ports: Vec<u16>,
     #[serde(default)]
@@ -1160,20 +1159,25 @@ pub struct CommandNetworkConfig {
     /// Localhost port ranges this command may bind, as `[start, end]` pairs.
     #[serde(default)]
     pub open_port_range: Vec<[u16; 2]>,
+    /// Hosts allowed only through their endpoint rules, as `{domain, endpoint_policy}`
+    /// entries of the profile `network.allow_domain`. The command proxy TLS-intercepts them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoint_policies: Vec<crate::profile::AllowDomainEntry>,
 }
 
 impl CommandNetworkConfig {
     fn merge_child(&self, child: &Self) -> Self {
         Self {
             allow_all: self.allow_all || child.allow_all,
-            allow_domain: crate::profile::merge_allow_domain(
-                &self.allow_domain,
-                &child.allow_domain,
-            ),
+            allow_domain: dedup_append(&self.allow_domain, &child.allow_domain),
             tcp_connect_ports: dedup_append(&self.tcp_connect_ports, &child.tcp_connect_ports),
             tcp_bind_ports: dedup_append(&self.tcp_bind_ports, &child.tcp_bind_ports),
             open_port: dedup_append(&self.open_port, &child.open_port),
             open_port_range: dedup_append(&self.open_port_range, &child.open_port_range),
+            endpoint_policies: crate::profile::merge_allow_domain(
+                &self.endpoint_policies,
+                &child.endpoint_policies,
+            ),
         }
     }
 }
@@ -3205,6 +3209,46 @@ fn valid_env_matcher_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
+/// Check one `endpoint_policies` entry: an exact host that `allow_domain` also lists,
+/// with endpoint rules.
+pub(crate) fn command_endpoint_policy_entry(
+    entry: &crate::profile::AllowDomainEntry,
+    allow_domain: &[String],
+) -> std::result::Result<(), String> {
+    let crate::profile::AllowDomainEntry::WithEndpoints {
+        domain,
+        endpoints,
+        endpoint_policy,
+    } = entry
+    else {
+        return Err(format!(
+            "'{}' has no endpoint rules; use allow_domain",
+            entry.domain()
+        ));
+    };
+    if !entry.has_endpoint_restrictions() {
+        return Err(format!(
+            "'{domain}' has no endpoint rules; use allow_domain"
+        ));
+    }
+    if !endpoints.is_empty() && endpoint_policy.is_some() {
+        return Err(format!(
+            "'{domain}' sets both endpoints and endpoint_policy; use one"
+        ));
+    }
+    nono::net_filter::validate_host_pattern(domain).map_err(|err| err.to_string())?;
+    if domain.contains('*') {
+        return Err(format!("'{domain}' needs an exact host for endpoint rules"));
+    }
+    if !allow_domain
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(domain))
+    {
+        return Err(format!("'{domain}' must also be listed in allow_domain"));
+    }
+    Ok(())
+}
+
 fn validate_network(
     command_name: &str,
     caller: &str,
@@ -3239,35 +3283,20 @@ fn validate_network(
             ),
         );
     }
-    for entry in &network.allow_domain {
-        if let Err(err) = nono::net_filter::validate_host_pattern(entry.domain()) {
+    for pattern in &network.allow_domain {
+        if let Err(err) = nono::net_filter::validate_host_pattern(pattern) {
             report.error(
                 "invalid_network_pattern",
                 format!("command '{command_name}' from.{caller} allow_domain: {err}"),
             );
         }
-        if let crate::profile::AllowDomainEntry::WithEndpoints {
-            domain,
-            endpoints,
-            endpoint_policy,
-        } = entry
-        {
-            if !endpoints.is_empty() && endpoint_policy.is_some() {
-                report.error(
-                    "invalid_network_pattern",
-                    format!(
-                        "command '{command_name}' from.{caller} allow_domain entry '{domain}' sets both endpoints and endpoint_policy; use one"
-                    ),
-                );
-            }
-            if entry.has_endpoint_restrictions() && domain.contains('*') {
-                report.error(
-                    "invalid_network_pattern",
-                    format!(
-                        "command '{command_name}' from.{caller} allow_domain entry '{domain}' needs an exact host for endpoint rules"
-                    ),
-                );
-            }
+    }
+    for entry in &network.endpoint_policies {
+        if let Err(err) = command_endpoint_policy_entry(entry, &network.allow_domain) {
+            report.error(
+                "invalid_network_pattern",
+                format!("command '{command_name}' from.{caller} endpoint_policies: {err}"),
+            );
         }
     }
 
@@ -4468,9 +4497,7 @@ mod tests {
         if let Some(git) = config.commands.get_mut("git") {
             git.sandbox = Some(CommandSandboxConfig {
                 network: Some(CommandNetworkConfig {
-                    allow_domain: vec![crate::profile::AllowDomainEntry::Plain(
-                        "api.openai.com".to_string(),
-                    )],
+                    allow_domain: vec!["api.openai.com".to_string()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -4490,10 +4517,10 @@ mod tests {
     }
 
     #[test]
-    fn command_network_accepts_allow_domain_endpoint_policy() {
+    fn command_network_endpoint_policies_need_an_allowed_exact_host() {
         let network: CommandNetworkConfig = serde_json::from_value(serde_json::json!({
-            "allow_domain": [
-                "example.com",
+            "allow_domain": ["git.example.com", "*.example.org"],
+            "endpoint_policies": [
                 {
                     "domain": "git.example.com",
                     "endpoint_policy": {
@@ -4501,16 +4528,12 @@ mod tests {
                         "allow": [{ "method": "GET", "path": "/**" }]
                     }
                 },
-                {
-                    "domain": "*.example.org",
-                    "endpoint_policy": {
-                        "allow": [{ "method": "GET", "path": "/**" }]
-                    }
-                }
+                { "domain": "*.example.org", "endpoint_policy": { "allow": [] } },
+                { "domain": "other.example.com", "endpoint_policy": { "allow": [] } },
+                "plain.example.com"
             ]
         }))
-        .expect("command network with endpoint policy");
-        assert!(network.allow_domain[1].has_endpoint_restrictions());
+        .expect("command network with endpoint policies");
 
         let mut config = active_git_config();
         if let Some(git) = config.commands.get_mut("git") {
@@ -4530,7 +4553,9 @@ mod tests {
                 .map(|f| f.message.as_str())
                 .collect::<Vec<_>>(),
             vec![
-                "command 'git' from.session allow_domain entry '*.example.org' needs an exact host for endpoint rules"
+                "command 'git' from.session endpoint_policies: '*.example.org' needs an exact host for endpoint rules",
+                "command 'git' from.session endpoint_policies: 'other.example.com' must also be listed in allow_domain",
+                "command 'git' from.session endpoint_policies: 'plain.example.com' has no endpoint rules; use allow_domain",
             ]
         );
     }
@@ -4549,9 +4574,7 @@ mod tests {
                 "git".to_string(),
                 CommandFromConfig::Policy(Box::new(CommandSandboxConfig {
                     network: Some(CommandNetworkConfig {
-                        allow_domain: vec![crate::profile::AllowDomainEntry::Plain(
-                            "api.openai.com".to_string(),
-                        )],
+                        allow_domain: vec!["api.openai.com".to_string()],
                         ..Default::default()
                     }),
                     ..Default::default()
