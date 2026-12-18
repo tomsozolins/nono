@@ -353,7 +353,17 @@ mod tests {
 
     #[test]
     fn json_malformed_target() {
-        for t in ["AmazonSSM", "Svc.", ".Op", "Svc.Op-x", "", "A..B", ".A.B", "A.B.", "A-x.B.C"] {
+        for t in [
+            "AmazonSSM",
+            "Svc.",
+            ".Op",
+            "Svc.Op-x",
+            "",
+            "A..B",
+            ".A.B",
+            "A.B.",
+            "A-x.B.C",
+        ] {
             check(
                 "POST",
                 "/",
@@ -378,7 +388,14 @@ mod tests {
             ),
             ("A.B.C", "C"),
         ] {
-            check("POST", "/", &[JSON11, ("X-Amz-Target", t)], b"", op, P::Json);
+            check(
+                "POST",
+                "/",
+                &[JSON11, ("X-Amz-Target", t)],
+                b"",
+                op,
+                P::Json,
+            );
         }
     }
 
