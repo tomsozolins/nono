@@ -112,7 +112,7 @@
         nativeBuildInputs = [ pkgs.pkg-config ];
         # Keep D-Bus tools in the development shell for manual Secret Service
         # testing; the package build itself uses the pure-Rust zbus client.
-        buildInputs = [ pkgs.dbus pkgs.rustc pkgs.cargo ];
+        buildInputs = [ pkgs.dbus pkgs.rustc pkgs.cargo pkgs.rustfmt ];
         shellHook = ''
           export CARGO_HOME="$PWD/.cargo-home"
         '';
