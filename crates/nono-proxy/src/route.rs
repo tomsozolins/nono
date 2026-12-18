@@ -1300,7 +1300,20 @@ fn build_tls_connector(
     .with_safe_default_protocol_versions()
     .map_err(|e| ProxyError::Config(format!("TLS config error: {}", e)))?;
 
+    if ca_path.is_some_and(|ca_path| ca_path.starts_with("kubeconfig+env:")) {
+        return Err(ProxyError::Config(
+            "tls_ca 'kubeconfig+env:' is not supported: a caller's KUBECONFIG must not add trust"
+                .to_string(),
+        ));
+    }
     let kubeconfig = ca_path.and_then(|ca_path| ca_path.strip_prefix(KUBECONFIG_CA_PREFIX));
+    if let Some(path) = kubeconfig
+        && !std::path::Path::new(path).is_absolute()
+    {
+        return Err(ProxyError::Config(format!(
+            "tls_ca 'kubeconfig:{path}': the kubeconfig path must be absolute"
+        )));
+    }
     let builder = match kubeconfig {
         // Not a weaker check: the verifier is the standard one with a reloaded CA set.
         Some(path) => builder
@@ -2959,6 +2972,21 @@ AAAAAAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                 ("b.example.com".to_string(), ca_b.into_bytes()),
             ]
         );
+    }
+
+    #[test]
+    fn kubeconfig_ca_connector_refuses_env_and_relative_kubeconfigs() {
+        let base = build_base_root_store();
+        for refused in [
+            "kubeconfig+env:/home/user/.kube/config",
+            "kubeconfig:kube/config",
+            "kubeconfig:~/.kube/config",
+        ] {
+            assert!(
+                build_tls_connector(&base, Some(refused), None, None).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]
