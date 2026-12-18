@@ -203,8 +203,10 @@ pub fn resolve(
             {
                 return ResolvedOperation::unknown(P::Json);
             }
-            return match targets[0].trim().split_once('.') {
-                Some((svc, op)) if valid_op(svc) && valid_op(op) => {
+            // Some services send a dotted prefix, e.g. CloudTrail:
+            // `com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.DescribeTrails`.
+            return match targets[0].trim().rsplit_once('.') {
+                Some((svc, op)) if svc.split('.').all(valid_op) && valid_op(op) => {
                     ResolvedOperation::named(op, P::Json)
                 }
                 _ => ResolvedOperation::unknown(P::Json),
@@ -351,7 +353,7 @@ mod tests {
 
     #[test]
     fn json_malformed_target() {
-        for t in ["AmazonSSM", "A.B.C", "Svc.", ".Op", "Svc.Op-x", ""] {
+        for t in ["AmazonSSM", "Svc.", ".Op", "Svc.Op-x", "", "A..B", ".A.B", "A.B.", "A-x.B.C"] {
             check(
                 "POST",
                 "/",
@@ -360,6 +362,23 @@ mod tests {
                 "Unknown",
                 P::Json,
             );
+        }
+    }
+
+    #[test]
+    fn json_dotted_target_prefix() {
+        for (t, op) in [
+            (
+                "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.DescribeTrails",
+                "DescribeTrails",
+            ),
+            (
+                "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.StopLogging",
+                "StopLogging",
+            ),
+            ("A.B.C", "C"),
+        ] {
+            check("POST", "/", &[JSON11, ("X-Amz-Target", t)], b"", op, P::Json);
         }
     }
 
