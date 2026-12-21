@@ -118,6 +118,10 @@ pub enum ApprovalRequest {
         args: Vec<String>,
         /// Command-policy caller identity (e.g. `"session"` or a chained command name)
         caller: String,
+        /// Display-only, redacted command lines of the mediated commands that
+        /// started the caller, outermost first. Empty when unknown. Never use it for a decision.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        caller_chain: Vec<String>,
         /// The intercept rule pattern that triggered this approval
         intercept_rule: String,
         /// Human-readable reason (may be empty)

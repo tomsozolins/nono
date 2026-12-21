@@ -627,6 +627,117 @@ pub(super) fn resolve_approval_route(
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ORIGIN_MAX_ENTRIES: usize = 8;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ORIGIN_MAX_ARGS: usize = 16;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ORIGIN_MAX_ARG_CHARS: usize = 128;
+
+/// The display-only origin chain of a mediated child: `origin` plus one
+/// redacted, bounded command line for `command`. Never use it for a decision.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn extend_origin(
+    origin: &[String],
+    command: &str,
+    argv: &[Vec<u8>],
+    redaction_policy: &nono::ScrubPolicy,
+) -> Vec<String> {
+    let args: Vec<String> = argv
+        .iter()
+        .skip(1)
+        .take(ORIGIN_MAX_ARGS)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    let mut entry = vec![command.to_string()];
+    entry.extend(
+        nono::scrub_argv_with_policy(&args, redaction_policy)
+            .into_iter()
+            .map(|arg| bounded_origin_arg(&arg)),
+    );
+    if argv.len().saturating_sub(1) > ORIGIN_MAX_ARGS {
+        entry.push("...".to_string());
+    }
+    let mut chain = origin.to_vec();
+    chain.push(entry.join(" "));
+    if chain.len() > ORIGIN_MAX_ENTRIES {
+        let keep_tail = ORIGIN_MAX_ENTRIES.saturating_sub(2);
+        let tail = chain.split_off(chain.len().saturating_sub(keep_tail));
+        chain.truncate(1);
+        chain.push("...".to_string());
+        chain.extend(tail);
+    }
+    chain
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bounded_origin_arg(arg: &str) -> String {
+    if arg.chars().count() <= ORIGIN_MAX_ARG_CHARS {
+        return arg.to_string();
+    }
+    let mut bounded: String = arg.chars().take(ORIGIN_MAX_ARG_CHARS).collect();
+    bounded.push_str("...");
+    bounded
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod origin_tests {
+    use super::*;
+
+    fn argv(args: &[&str]) -> Vec<Vec<u8>> {
+        args.iter().map(|a| a.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn extend_origin_uses_the_command_name_and_appends() {
+        let policy = nono::ScrubPolicy::secure_default();
+        let first = extend_origin(
+            &[],
+            "git",
+            &argv(&["/usr/bin/git", "push", "origin"]),
+            &policy,
+        );
+        assert_eq!(first, vec!["git push origin".to_string()]);
+        let second = extend_origin(&first, "ssh", &argv(&["ssh", "host"]), &policy);
+        assert_eq!(
+            second,
+            vec!["git push origin".to_string(), "ssh host".to_string()]
+        );
+    }
+
+    #[test]
+    fn extend_origin_redacts_secrets() {
+        let policy = nono::ScrubPolicy::secure_default();
+        let chain = extend_origin(
+            &[],
+            "git",
+            &argv(&["git", "push", "https://alice:hunter2@example.com/repo.git"]),
+            &policy,
+        );
+        assert!(!chain[0].contains("hunter2"), "{chain:?}");
+    }
+
+    #[test]
+    fn extend_origin_bounds_args_and_depth() {
+        let policy = nono::ScrubPolicy::secure_default();
+        let long = "a".repeat(ORIGIN_MAX_ARG_CHARS + 10);
+        let mut many = vec!["cmd".to_string(); ORIGIN_MAX_ARGS + 5];
+        many.push(long);
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let chain = extend_origin(&[], "cmd", &argv(&many), &policy);
+        assert!(chain[0].ends_with(" ..."), "{chain:?}");
+
+        let mut chain = Vec::new();
+        for i in 0..(ORIGIN_MAX_ENTRIES + 4) {
+            chain = extend_origin(&chain, &format!("c{i}"), &argv(&["x"]), &policy);
+        }
+        assert_eq!(chain.len(), ORIGIN_MAX_ENTRIES);
+        assert_eq!(chain[0], "c0");
+        assert_eq!(chain[1], "...");
+        assert_eq!(chain.last().map(String::as_str), Some("c11"));
+    }
+}
+
 /// Deny reason for a non-granted approval decision, carrying the backend's
 /// stated reason when it provided one so audit entries record who refused
 /// and why, not just that a refusal happened.

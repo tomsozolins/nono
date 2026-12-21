@@ -305,6 +305,7 @@ mod tests {
             command: "git".to_string(),
             args: vec!["git".to_string(), "push".to_string()],
             caller: "session".to_string(),
+            caller_chain: Vec::new(),
             intercept_rule: "push".to_string(),
             reason: None,
             child_pid: 99,
