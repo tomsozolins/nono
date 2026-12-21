@@ -34,3 +34,4 @@ TODO: Remove this section when the workflow runs on a hosted runner again.
 | https://github.com/tomsozolins/nono/pull/8 | `upgrades` on command policy credentials (stacked on #7) | https://github.com/nolabs-ai/nono/issues/2396 | nono supports `upgrades` on command policy credentials |
 | https://github.com/tomsozolins/nono/pull/9 | `starts_with` argv matcher | - | nono can match a part of an argv token |
 | https://github.com/tomsozolins/nono/pull/10 | `network.endpoint_policies` in command sandboxes: `{domain, endpoint_policy}` for hosts of `allow_domain` | - | nono supports endpoint policies in command sandbox networks |
+| https://github.com/tomsozolins/nono/pull/19 | `caller_chain` on command approvals: a "Started by" line with the redacted launch argv of the callers | - | nono shows the commands that started the caller in a command approval |
