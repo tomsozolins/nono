@@ -10,18 +10,18 @@ Each patch is one PR in this fork. Its PR description gives the purpose and the 
 - TODO: After each upstream release or sync, examine each row. If upstream has the change,
   open a PR that reverts the patch and removes its row.
 
-## Nix cache
+## Build and test
 
-The "Fork Nix cache" workflow (`.github/workflows/nix-cache.yml`) pushes the build to the
-`tomsozolins` Cachix cache. When the workflow cannot run (no hosted runner for its `runs-on`),
-build nono locally and push it.
+The fork has no CI build or tests. Do them locally.
+
+- Before you push a PR, run the checks in `AGENTS.md`.
+- After a PR merges to `main`, build nono with Nix and push it to the `tomsozolins` Cachix cache:
 
 ```sh
 nix build github:tomsozolins/nono/<commit> --print-out-paths | cachix push tomsozolins
 ```
 
 Build by the exact commit, so that the store path is the same as the one home-manager evaluates.
-TODO: Remove this section when the workflow runs on a hosted runner again.
 
 ## Patches
 
