@@ -120,6 +120,9 @@ struct ActiveChild {
     /// fresh ancestry walk — which would treat the command as its own caller and
     /// check a nonexistent `<cmd>.can_use[<cmd>]` self-edge.
     launch_caller: Caller,
+    /// Display-only, redacted command lines from the outermost mediated
+    /// command to this one. Never use it for a decision.
+    origin: Vec<String>,
     /// Monotonic start time (pbi_start_tvsec * 1_000_000 + pbi_start_tvusec)
     /// used to detect stale pid map entries.
     start_usec: u64,
@@ -1038,24 +1041,31 @@ fn handle_shim_stream_inner(
         });
     }
 
-    let caller = match resolve_caller(auth.peer_pid, session_root_pid, state, &request.command) {
-        Ok(caller) => caller,
-        Err(err) => {
-            record_command_policy_audit(
-                audit_recorder.as_ref(),
-                &request,
-                &state.redaction_policy,
-                session_id,
-                auth.peer_pid,
-                session_root_pid,
-                None,
-                CommandPolicyDecision::Denied,
-                Some(err.to_string()),
-                None,
-            )?;
-            return Err(err);
-        }
-    };
+    let (caller, caller_origin) =
+        match resolve_caller_and_origin(auth.peer_pid, session_root_pid, state, &request.command) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                record_command_policy_audit(
+                    audit_recorder.as_ref(),
+                    &request,
+                    &state.redaction_policy,
+                    session_id,
+                    auth.peer_pid,
+                    session_root_pid,
+                    None,
+                    CommandPolicyDecision::Denied,
+                    Some(err.to_string()),
+                    None,
+                )?;
+                return Err(err);
+            }
+        };
+    let child_origin = super::extend_origin(
+        &caller_origin,
+        &request.command,
+        &request.argv,
+        &state.redaction_policy,
+    );
     let policy = match select_effective_policy(&state.plan.config, &request.command, &caller) {
         Ok(policy) => policy,
         Err(err) => {
@@ -1250,6 +1260,7 @@ fn handle_shim_stream_inner(
                     command: request.command.clone(),
                     args: argv_display,
                     caller: caller_label(&caller),
+                    caller_chain: caller_origin.clone(),
                     intercept_rule: rule_label,
                     reason,
                     child_pid: auth.peer_pid,
@@ -1373,6 +1384,7 @@ fn handle_shim_stream_inner(
             command: request.command.clone(),
             args: argv_display,
             caller: caller_label(&caller),
+            caller_chain: caller_origin.clone(),
             intercept_rule: intercept.rule_label(),
             reason: None,
             child_pid: auth.peer_pid,
@@ -1478,6 +1490,7 @@ fn handle_shim_stream_inner(
                 state,
                 &request.command,
                 &caller,
+                &child_origin,
                 auth.peer_pid,
                 launch,
                 stdio,
@@ -1582,6 +1595,7 @@ fn handle_shim_stream_inner(
                 state,
                 &request.command,
                 &caller,
+                &child_origin,
                 auth.peer_pid,
                 launch,
                 stdio,
@@ -1672,6 +1686,7 @@ fn handle_shim_stream_inner(
                 state,
                 &request.command,
                 &caller,
+                &child_origin,
                 auth.peer_pid,
                 launch,
                 stdio,
@@ -1758,6 +1773,7 @@ fn handle_shim_stream_inner(
             state,
             &request.command,
             &caller,
+            &child_origin,
             auth.peer_pid,
             launch,
             stdio,
@@ -1892,13 +1908,26 @@ fn owns_orphan(state: &ToolSandboxState, pid: u32) -> bool {
             }))
 }
 
+#[cfg(test)]
 fn resolve_caller(
     peer_pid: u32,
     session_root_pid: u32,
     state: &ToolSandboxState,
     command_name: &str,
 ) -> Result<Caller> {
-    resolve_caller_with(
+    resolve_caller_and_origin(peer_pid, session_root_pid, state, command_name)
+        .map(|(caller, _)| caller)
+}
+
+/// Also returns the display-only origin chain of the live mediated command
+/// that the walk found. Every other path returns an empty chain.
+fn resolve_caller_and_origin(
+    peer_pid: u32,
+    session_root_pid: u32,
+    state: &ToolSandboxState,
+    command_name: &str,
+) -> Result<(Caller, Vec<String>)> {
+    resolve_caller_and_origin_with(
         peer_pid,
         session_root_pid,
         state,
@@ -1919,6 +1948,7 @@ fn resolve_caller(
 /// `resolve_severed` receives the daemon pid `D` (last non-init pid in the walk);
 /// a parameter so tests can drive the severed branch without a real reparented
 /// process. Mirrors the Linux `lineage_cgroup` seam.
+#[cfg(test)]
 fn resolve_caller_with(
     peer_pid: u32,
     session_root_pid: u32,
@@ -1926,20 +1956,37 @@ fn resolve_caller_with(
     command_name: &str,
     resolve_severed: impl Fn(u32) -> Option<Caller>,
 ) -> Result<Caller> {
+    resolve_caller_and_origin_with(
+        peer_pid,
+        session_root_pid,
+        state,
+        command_name,
+        resolve_severed,
+    )
+    .map(|(caller, _)| caller)
+}
+
+fn resolve_caller_and_origin_with(
+    peer_pid: u32,
+    session_root_pid: u32,
+    state: &ToolSandboxState,
+    command_name: &str,
+    resolve_severed: impl Fn(u32) -> Option<Caller>,
+) -> Result<(Caller, Vec<String>)> {
     let mut pid = peer_pid;
     // On a severed walk this ends as the reparented daemon `D` (ppid 1).
     let mut last_non_init = peer_pid;
     for _ in 0..ANCESTRY_DEPTH_LIMIT {
-        if let Some((cmd, launch_caller)) = live_active_child(pid, state)? {
+        if let Some((cmd, launch_caller, origin)) = live_active_child_with_origin(pid, state)? {
             if cmd == command_name
                 && !has_explicit_self_invocation_entry(&state.plan.config, command_name)
             {
-                return Ok(launch_caller);
+                return Ok((launch_caller, origin));
             }
-            return Ok(Caller::Command { name: cmd });
+            return Ok((Caller::Command { name: cmd }, origin));
         }
         if pid == session_root_pid {
-            return Ok(Caller::Session);
+            return Ok((Caller::Session, Vec::new()));
         }
         if pid == 0 || pid == 1 {
             break;
@@ -1961,16 +2008,16 @@ fn resolve_caller_with(
         if name == command_name
             && !has_explicit_self_invocation_entry(&state.plan.config, command_name)
         {
-            return Ok(launch_caller);
+            return Ok((launch_caller, Vec::new()));
         }
-        return Ok(Caller::Command { name });
+        return Ok((Caller::Command { name }, Vec::new()));
     }
     if peer_sid == Some(session_root_pid) {
-        return Ok(Caller::Session);
+        return Ok((Caller::Session, Vec::new()));
     }
     // A genuine daemon calls its own setsid().
     if let Some(caller) = resolve_severed(last_non_init) {
-        return Ok(caller);
+        return Ok((caller, Vec::new()));
     }
     Err(NonoError::BlockedCommand {
         command: "unknown".to_string(),
@@ -2636,6 +2683,14 @@ fn parent_pid(pid: u32) -> Result<u32> {
 /// recursive tool calls keep the current effective command sandbox instead of requiring
 /// a `<cmd>.can_use[<cmd>]` edge.
 fn live_active_child(pid: u32, state: &ToolSandboxState) -> Result<Option<(String, Caller)>> {
+    Ok(live_active_child_with_origin(pid, state)?
+        .map(|(command, launch_caller, _)| (command, launch_caller)))
+}
+
+fn live_active_child_with_origin(
+    pid: u32,
+    state: &ToolSandboxState,
+) -> Result<Option<(String, Caller, Vec<String>)>> {
     let map = state.active_children.lock().map_err(|_| {
         NonoError::SandboxInit("command-mediation pid map lock poisoned".to_string())
     })?;
@@ -2645,7 +2700,11 @@ fn live_active_child(pid: u32, state: &ToolSandboxState) -> Result<Option<(Strin
     if !is_pid_alive_with_start(pid, child.start_usec) {
         return Ok(None);
     }
-    Ok(Some((child.command.clone(), child.launch_caller.clone())))
+    Ok(Some((
+        child.command.clone(),
+        child.launch_caller.clone(),
+        child.origin.clone(),
+    )))
 }
 
 /// Resolve the active command that owns the URL-open shim at `peer_pid`, along
@@ -2711,11 +2770,30 @@ fn pgroup_may_be_reachable(pid: u32, expected_start_usec: u64) -> bool {
     }
 }
 
+#[cfg(test)]
 fn track_child(
     state: &ToolSandboxState,
     child_pid: u32,
     command_name: &str,
     launch_caller: &Caller,
+    requester_pid: u32,
+) -> Result<()> {
+    track_child_with_origin(
+        state,
+        child_pid,
+        command_name,
+        launch_caller,
+        &[],
+        requester_pid,
+    )
+}
+
+fn track_child_with_origin(
+    state: &ToolSandboxState,
+    child_pid: u32,
+    command_name: &str,
+    launch_caller: &Caller,
+    origin: &[String],
     requester_pid: u32,
 ) -> Result<()> {
     let identity = daemon_identity(child_pid);
@@ -2732,6 +2810,7 @@ fn track_child(
         ActiveChild {
             command: command_name.to_string(),
             launch_caller: launch_caller.clone(),
+            origin: origin.to_vec(),
             start_usec,
             requester_pid,
             requester_pgid,
@@ -4129,6 +4208,7 @@ fn launch_child(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     requester_pid: u32,
     spec: ToolSandboxChildLaunchSpec,
     stdio: StdioFds,
@@ -4137,6 +4217,7 @@ fn launch_child(
         state,
         command_name,
         launch_caller,
+        origin,
         requester_pid,
         &spec,
         stdio,
@@ -4147,6 +4228,7 @@ fn launch_child_with_direct_fds(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     requester_pid: u32,
     spec: &ToolSandboxChildLaunchSpec,
     stdio: StdioFds,
@@ -4156,6 +4238,7 @@ fn launch_child_with_direct_fds(
             state,
             command_name,
             launch_caller,
+            origin,
             requester_pid,
             spec,
             stdio,
@@ -4171,6 +4254,7 @@ fn launch_child_with_direct_fds(
         state,
         command_name,
         launch_caller,
+        origin,
         requester_pid,
         &mut child,
     )?;
@@ -4185,6 +4269,7 @@ fn launch_child_with_brokered_stdio(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     requester_pid: u32,
     spec: &ToolSandboxChildLaunchSpec,
     stdio: StdioFds,
@@ -4208,11 +4293,12 @@ fn launch_child_with_brokered_stdio(
 
     let mut child = command.spawn().map_err(NonoError::CommandExecution)?;
     drop(command);
-    track_child(
+    track_child_with_origin(
         state,
         child.id(),
         command_name,
         launch_caller,
+        origin,
         requester_pid,
     )?;
 
@@ -4446,6 +4532,7 @@ fn launch_child_with_capture(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     requester_pid: u32,
     spec: ToolSandboxChildLaunchSpec,
     stdio: StdioFds,
@@ -4469,11 +4556,12 @@ fn launch_child_with_capture(
 
     let mut child = command.spawn().map_err(NonoError::CommandExecution)?;
     drop(command);
-    track_child(
+    track_child_with_origin(
         state,
         child.id(),
         command_name,
         launch_caller,
+        origin,
         requester_pid,
     )?;
 
@@ -4504,14 +4592,16 @@ fn wait_for_tracked_child(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     requester_pid: u32,
     child: &mut Child,
 ) -> Result<i32> {
-    track_child(
+    track_child_with_origin(
         state,
         child.id(),
         command_name,
         launch_caller,
+        origin,
         requester_pid,
     )?;
     let status = child.wait().map_err(NonoError::CommandExecution);
@@ -7508,6 +7598,44 @@ mod tests {
         let caller = resolve_caller(pid, pid, &state, "ssh")?;
 
         assert!(matches!(caller, Caller::Command { name } if name == "git"));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_caller_returns_the_origin_of_the_live_caller() -> Result<()> {
+        let state = test_state();
+        let pid = std::process::id();
+        let origin = vec!["git push origin main".to_string()];
+        track_child_with_origin(&state, pid, "git", &Caller::Session, &origin, pid)?;
+
+        let (caller, caller_origin) = resolve_caller_and_origin(pid, pid, &state, "ssh")?;
+
+        assert!(matches!(caller, Caller::Command { name } if name == "git"));
+        assert_eq!(caller_origin, origin);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_caller_returns_no_origin_for_the_session_or_lineage_fallback() -> Result<()> {
+        let state = test_state();
+        let pid = std::process::id();
+        let (caller, origin) = resolve_caller_and_origin(pid, pid, &state, "git")?;
+        assert!(matches!(caller, Caller::Session));
+        assert!(origin.is_empty());
+
+        let leader = SessionLeaderChild::spawn();
+        state.session_lineage.record(
+            leader.sid(),
+            "parent",
+            &Caller::Session,
+            Some(leader.identity()),
+        );
+        let (caller, origin) =
+            resolve_caller_and_origin_with(leader.sid(), UNRELATED_ROOT, &state, "child", |_| {
+                None
+            })?;
+        assert!(matches!(caller, Caller::Command { name } if name == "parent"));
+        assert!(origin.is_empty());
         Ok(())
     }
 

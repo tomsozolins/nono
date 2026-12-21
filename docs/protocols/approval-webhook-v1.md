@@ -175,7 +175,7 @@ Both variants `POST` the same JSON body:
 | `capability` | `path`, `access` (`Read`, `Write`, `ReadWrite`) |
 | `network` | `host`, `port`, `protocol`, `resolved_ips` |
 | `endpoint` | `route_id`, `credential_route`, `upstream`, `method`, `path`, `rule_label`, `operation` (nullable) |
-| `command` | `command`, `args`, `caller`, `intercept_rule` |
+| `command` | `command`, `args`, `caller`, `caller_chain` (omitted when empty), `intercept_rule` |
 | `unix_socket` | `path`, `op` (`connect`, `bind`) |
 
 Receivers MUST ignore request fields they do not recognize, so fields can be
@@ -190,6 +190,10 @@ requests MUST key them on `(route_id, upstream, method, path, operation)`. A
 grant for `DescribeInstances` does not satisfy `TerminateInstances`, a grant for
 `"Unknown"` covers only `Unknown`, and a grant for `operation: null` never
 satisfies a non-null operation.
+
+`caller_chain` lists the redacted command lines of the mediated commands that
+started the caller, outermost first. It is display context only: it does not
+identify what the request runs, so never key a grant on it.
 
 Every variant also carries `request_id`, `session_id`, `reason` (nullable), and
 `child_pid`. Endpoint requests carry the session that owns the proxy; only an

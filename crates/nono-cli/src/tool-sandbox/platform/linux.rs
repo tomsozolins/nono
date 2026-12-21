@@ -203,6 +203,9 @@ struct ActiveChild {
     /// fresh ancestry walk — which would treat the command as its own caller and
     /// check a nonexistent `<cmd>.can_use[<cmd>]` self-edge.
     launch_caller: Caller,
+    /// Display-only, redacted command lines from the outermost mediated
+    /// command to this one. Never use it for a decision.
+    origin: Vec<String>,
 }
 
 struct ChildLaunchResult {
@@ -1239,24 +1242,31 @@ fn handle_shim_stream_inner(
     let auth = authenticate_shim(peer_pid, shim_fd, &request.command, state)?;
     let stdio = recv_stdio_fds(stream)?;
 
-    let caller = match resolve_caller(auth.peer_pid, session_root_pid, state, &request.command) {
-        Ok(caller) => caller,
-        Err(err) => {
-            record_command_policy_audit(
-                audit_recorder.as_ref(),
-                &request,
-                &state.redaction_policy,
-                session_id,
-                auth.peer_pid,
-                session_root_pid,
-                None,
-                CommandPolicyDecision::Denied,
-                Some(err.to_string()),
-                None,
-            )?;
-            return Err(err);
-        }
-    };
+    let (caller, caller_origin) =
+        match resolve_caller_and_origin(auth.peer_pid, session_root_pid, state, &request.command) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                record_command_policy_audit(
+                    audit_recorder.as_ref(),
+                    &request,
+                    &state.redaction_policy,
+                    session_id,
+                    auth.peer_pid,
+                    session_root_pid,
+                    None,
+                    CommandPolicyDecision::Denied,
+                    Some(err.to_string()),
+                    None,
+                )?;
+                return Err(err);
+            }
+        };
+    let child_origin = super::extend_origin(
+        &caller_origin,
+        &request.command,
+        &request.argv,
+        &state.redaction_policy,
+    );
 
     if state.plan.deny_only.contains_key(&request.command) {
         record_command_policy_audit(
@@ -1471,6 +1481,7 @@ fn handle_shim_stream_inner(
                     command: request.command.clone(),
                     args: argv_display,
                     caller: caller_label(&caller),
+                    caller_chain: caller_origin.clone(),
                     intercept_rule: rule_label,
                     reason,
                     child_pid: auth.peer_pid,
@@ -1600,6 +1611,7 @@ fn handle_shim_stream_inner(
             command: request.command.clone(),
             args: argv_display,
             caller: caller_label(&caller),
+            caller_chain: caller_origin.clone(),
             intercept_rule: intercept.rule_label(),
             reason: None,
             child_pid: auth.peer_pid,
@@ -1702,7 +1714,14 @@ fn handle_shim_stream_inner(
         let result = (|| {
             let launch =
                 build_child_launch_spec(state, &request, effective_sandbox, &launch_context)?;
-            launch_child_with_capture(state, &request.command, &caller, launch, stdio)
+            launch_child_with_capture(
+                state,
+                &request.command,
+                &caller,
+                &child_origin,
+                launch,
+                stdio,
+            )
         })();
         state.active_count.fetch_sub(1, Ordering::SeqCst);
         return match result {
@@ -1801,7 +1820,14 @@ fn handle_shim_stream_inner(
         let result = (|| {
             let launch =
                 build_child_launch_spec(state, &request, effective_sandbox, &launch_context)?;
-            launch_child_with_capture(state, &request.command, &caller, launch, stdio)
+            launch_child_with_capture(
+                state,
+                &request.command,
+                &caller,
+                &child_origin,
+                launch,
+                stdio,
+            )
         })();
         state.active_count.fetch_sub(1, Ordering::SeqCst);
         match &result {
@@ -1883,7 +1909,14 @@ fn handle_shim_stream_inner(
                 false,
                 &launch_context,
             )?;
-            launch_child(state, &request.command, &caller, launch, stdio)
+            launch_child(
+                state,
+                &request.command,
+                &caller,
+                &child_origin,
+                launch,
+                stdio,
+            )
         })();
         state.active_count.fetch_sub(1, Ordering::SeqCst);
         return match result {
@@ -1962,7 +1995,14 @@ fn handle_shim_stream_inner(
 
     let result = (|| {
         let launch = build_child_launch_spec(state, &request, effective_sandbox, &launch_context)?;
-        launch_child(state, &request.command, &caller, launch, stdio)
+        launch_child(
+            state,
+            &request.command,
+            &caller,
+            &child_origin,
+            launch,
+            stdio,
+        )
     })();
     state.active_count.fetch_sub(1, Ordering::SeqCst);
     match result {
@@ -2066,13 +2106,26 @@ fn owns_orphan(state: &ToolSandboxState, pid: u32) -> bool {
     state.lineage.resolve_severed_command(pid).is_some()
 }
 
+#[cfg(test)]
 fn resolve_caller(
     peer_pid: u32,
     session_root_pid: u32,
     state: &ToolSandboxState,
     command_name: &str,
 ) -> Result<Caller> {
-    resolve_caller_with(peer_pid, session_root_pid, state, command_name, |pid| {
+    resolve_caller_and_origin(peer_pid, session_root_pid, state, command_name)
+        .map(|(caller, _)| caller)
+}
+
+/// Also returns the display-only origin chain of the live mediated command
+/// that the walk found. Every other path returns an empty chain.
+fn resolve_caller_and_origin(
+    peer_pid: u32,
+    session_root_pid: u32,
+    state: &ToolSandboxState,
+    command_name: &str,
+) -> Result<(Caller, Vec<String>)> {
+    resolve_caller_and_origin_with(peer_pid, session_root_pid, state, command_name, |pid| {
         state
             .lineage
             .resolve_severed_command(pid)
@@ -2082,6 +2135,7 @@ fn resolve_caller(
 
 /// `resolve_severed` is a parameter so tests can drive the fallback without a
 /// real reparented process.
+#[cfg(test)]
 fn resolve_caller_with(
     peer_pid: u32,
     session_root_pid: u32,
@@ -2089,20 +2143,40 @@ fn resolve_caller_with(
     command_name: &str,
     resolve_severed: impl Fn(u32) -> Option<Caller>,
 ) -> Result<Caller> {
+    resolve_caller_and_origin_with(
+        peer_pid,
+        session_root_pid,
+        state,
+        command_name,
+        resolve_severed,
+    )
+    .map(|(caller, _)| caller)
+}
+
+fn resolve_caller_and_origin_with(
+    peer_pid: u32,
+    session_root_pid: u32,
+    state: &ToolSandboxState,
+    command_name: &str,
+    resolve_severed: impl Fn(u32) -> Option<Caller>,
+) -> Result<(Caller, Vec<String>)> {
     let mut pid = peer_pid;
     for _ in 0..ANCESTRY_DEPTH_LIMIT {
-        if let Some((command, launch_caller)) = live_active_child(pid, state)? {
+        if let Some((command, launch_caller, origin)) = live_active_child_with_origin(pid, state)? {
             if command == command_name
                 && !has_explicit_self_invocation_entry(&state.plan.config, command_name)
             {
-                return Ok(launch_caller);
+                return Ok((launch_caller, origin));
             }
-            return Ok(Caller::Command { command, pid });
+            return Ok((Caller::Command { command, pid }, origin));
         }
         if pid == session_root_pid {
-            return Ok(Caller::Session {
-                pid: session_root_pid,
-            });
+            return Ok((
+                Caller::Session {
+                    pid: session_root_pid,
+                },
+                Vec::new(),
+            ));
         }
         if pid <= 1 {
             break;
@@ -2112,7 +2186,7 @@ fn resolve_caller_with(
     // Walk stopped short of the root: an ancestor daemonized (reparented to pid 1).
     // Attribute to the spawning command via the lineage marker, never the session.
     if let Some(caller) = resolve_severed(peer_pid) {
-        return Ok(caller);
+        return Ok((caller, Vec::new()));
     }
     Err(NonoError::SandboxInit(
         "command-policy caller ancestry could not be trusted".to_string(),
@@ -2124,6 +2198,14 @@ fn resolve_caller_with(
 /// recursive tool calls keep the current effective command sandbox instead of requiring
 /// a `<cmd>.can_use[<cmd>]` edge.
 fn live_active_child(pid: u32, state: &ToolSandboxState) -> Result<Option<(String, Caller)>> {
+    Ok(live_active_child_with_origin(pid, state)?
+        .map(|(command, launch_caller, _)| (command, launch_caller)))
+}
+
+fn live_active_child_with_origin(
+    pid: u32,
+    state: &ToolSandboxState,
+) -> Result<Option<(String, Caller, Vec<String>)>> {
     let map = state.active_children.lock().map_err(|_| {
         NonoError::SandboxInit("command-mediation pid map lock poisoned".to_string())
     })?;
@@ -2131,7 +2213,11 @@ fn live_active_child(pid: u32, state: &ToolSandboxState) -> Result<Option<(Strin
         return Ok(None);
     };
     if active_child_is_live(pid, active)? {
-        Ok(Some((active.command.clone(), active.launch_caller.clone())))
+        Ok(Some((
+            active.command.clone(),
+            active.launch_caller.clone(),
+            active.origin.clone(),
+        )))
     } else {
         Ok(None)
     }
@@ -4589,15 +4675,16 @@ fn launch_child(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     spec: ToolSandboxChildLaunchSpec,
     stdio: StdioFds,
 ) -> Result<ChildLaunchResult> {
     let start_total = std::time::Instant::now();
     let start_spawn_wait = std::time::Instant::now();
     let result = match spec.stdio_mode.as_str() {
-        "pty" => launch_child_with_pty(state, command_name, launch_caller, &spec, stdio),
+        "pty" => launch_child_with_pty(state, command_name, launch_caller, origin, &spec, stdio),
         "direct_fds" => {
-            launch_child_with_direct_fds(state, command_name, launch_caller, &spec, stdio)
+            launch_child_with_direct_fds(state, command_name, launch_caller, origin, &spec, stdio)
         }
         other => Err(NonoError::ConfigParse(format!(
             "invalid command-mediation stdio mode '{other}'"
@@ -4615,11 +4702,19 @@ fn launch_child_with_direct_fds(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     spec: &ToolSandboxChildLaunchSpec,
     stdio: StdioFds,
 ) -> Result<ChildLaunchResult> {
     if spec.stdio_limits.is_some() {
-        return launch_child_with_brokered_stdio(state, command_name, launch_caller, spec, stdio);
+        return launch_child_with_brokered_stdio(
+            state,
+            command_name,
+            launch_caller,
+            origin,
+            spec,
+            stdio,
+        );
     }
     let mut command = prepare_launcher_command(state, spec)?;
     command
@@ -4630,7 +4725,7 @@ fn launch_child_with_direct_fds(
     let mut child =
         crate::owned_children::spawn(&mut command).map_err(NonoError::CommandExecution)?;
     drop(command);
-    let exit_code = wait_for_tracked_child(state, command_name, launch_caller, &mut child)?;
+    let exit_code = wait_for_tracked_child(state, command_name, launch_caller, origin, &mut child)?;
     Ok(ChildLaunchResult {
         exit_code,
         stdio: None,
@@ -4642,6 +4737,7 @@ fn launch_child_with_brokered_stdio(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     spec: &ToolSandboxChildLaunchSpec,
     stdio: StdioFds,
 ) -> Result<ChildLaunchResult> {
@@ -4666,7 +4762,7 @@ fn launch_child_with_brokered_stdio(
     let mut child =
         crate::owned_children::spawn(&mut command).map_err(NonoError::CommandExecution)?;
     drop(command);
-    track_spawned_child(state, command_name, launch_caller, &mut child)?;
+    track_spawned_child(state, command_name, launch_caller, origin, &mut child)?;
 
     let exceeded = Arc::new(AtomicBool::new(false));
     let stdout_exceeded = exceeded.clone();
@@ -4900,6 +4996,7 @@ fn launch_child_with_capture(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     spec: ToolSandboxChildLaunchSpec,
     stdio: StdioFds,
 ) -> Result<(i32, Vec<u8>)> {
@@ -4933,7 +5030,7 @@ fn launch_child_with_capture(
     // the parent, so reading from pipe_read will yield EOF when the child
     // closes its stdout (on exit or explicit close).
 
-    track_spawned_child(state, command_name, launch_caller, &mut child)?;
+    track_spawned_child(state, command_name, launch_caller, origin, &mut child)?;
 
     let mut captured = Vec::new();
     let mut pipe_reader =
@@ -4961,6 +5058,7 @@ fn launch_child_with_pty(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     spec: &ToolSandboxChildLaunchSpec,
     stdio: StdioFds,
 ) -> Result<ChildLaunchResult> {
@@ -4984,7 +5082,7 @@ fn launch_child_with_pty(
         crate::owned_children::spawn(&mut command).map_err(NonoError::CommandExecution)?;
     drop(command);
     drop(pty.slave);
-    track_spawned_child(state, command_name, launch_caller, &mut child)?;
+    track_spawned_child(state, command_name, launch_caller, origin, &mut child)?;
     let status = relay_pty_and_wait(&mut child, pty.master, stdio);
     untrack_child(state, child.id())?;
     Ok(ChildLaunchResult {
@@ -4998,9 +5096,10 @@ fn wait_for_tracked_child(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     child: &mut Child,
 ) -> Result<i32> {
-    track_spawned_child(state, command_name, launch_caller, child)?;
+    track_spawned_child(state, command_name, launch_caller, origin, child)?;
     let status = child.wait().map_err(NonoError::CommandExecution);
     untrack_child(state, child.id())?;
     status.map(exit_status_code)
@@ -5010,9 +5109,12 @@ fn track_spawned_child(
     state: &ToolSandboxState,
     command_name: &str,
     launch_caller: &Caller,
+    origin: &[String],
     child: &mut Child,
 ) -> Result<()> {
-    if let Err(err) = track_child(state, child.id(), command_name, launch_caller) {
+    if let Err(err) =
+        track_child_with_origin(state, child.id(), command_name, launch_caller, origin)
+    {
         let _ = child.kill();
         let _ = child.wait();
         return Err(err);
@@ -5020,11 +5122,22 @@ fn track_spawned_child(
     Ok(())
 }
 
+#[cfg(test)]
 fn track_child(
     state: &ToolSandboxState,
     child_pid: u32,
     command_name: &str,
     launch_caller: &Caller,
+) -> Result<()> {
+    track_child_with_origin(state, child_pid, command_name, launch_caller, &[])
+}
+
+fn track_child_with_origin(
+    state: &ToolSandboxState,
+    child_pid: u32,
+    command_name: &str,
+    launch_caller: &Caller,
+    origin: &[String],
 ) -> Result<()> {
     let pidfd = open_pidfd(child_pid)?;
     let mut map = state.active_children.lock().map_err(|_| {
@@ -5036,6 +5149,7 @@ fn track_child(
             command: command_name.to_string(),
             pidfd,
             launch_caller: launch_caller.clone(),
+            origin: origin.to_vec(),
         },
     );
     Ok(())
@@ -6709,6 +6823,28 @@ mod tests {
     }
 
     #[test]
+    fn resolve_caller_returns_the_origin_of_the_live_caller() -> Result<()> {
+        let state = test_state_with_chaining_paths(
+            PathBuf::from("/tmp/nono-tool-sandbox-test"),
+            PathBuf::from("/tmp/nono-tool-sandbox-test/supervisor.sock"),
+            PathBuf::from("/tmp/nono-tool-sandbox-test/shims"),
+            ShimIdentity {
+                path: PathBuf::from("/tmp/nono-tool-sandbox-test/shims/git"),
+                id: FileId { dev: 1, ino: 1 },
+            },
+        );
+        let pid = std::process::id();
+        let origin = vec!["git push origin main".to_string()];
+        track_child_with_origin(&state, pid, "git", &Caller::Session { pid }, &origin)?;
+
+        let (caller, caller_origin) = resolve_caller_and_origin(pid, pid, &state, "ssh")?;
+
+        assert!(matches!(caller, Caller::Command { ref command, .. } if command == "git"));
+        assert_eq!(caller_origin, origin);
+        Ok(())
+    }
+
+    #[test]
     fn resolve_caller_uses_launch_caller_for_self_invocation() -> Result<()> {
         let state = test_state_with_chaining_paths(
             PathBuf::from("/tmp/nono-tool-sandbox-test"),
@@ -6870,6 +7006,22 @@ mod tests {
         })?;
 
         assert!(matches!(caller, Caller::Command { command, .. } if command == "tmux"));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_caller_returns_no_origin_for_a_daemonized_caller() -> Result<()> {
+        let state =
+            test_state_for_membership(PathBuf::from("/tmp/nono-tool-sandbox-test/supervisor.sock"));
+        let (_, origin) =
+            resolve_caller_and_origin_with(DAEMONIZED_PEER, UNRELATED_ROOT, &state, "git", |_| {
+                Some(Caller::Command {
+                    command: "tmux".to_string(),
+                    pid: DAEMONIZED_PEER,
+                })
+            })?;
+
+        assert!(origin.is_empty());
         Ok(())
     }
 

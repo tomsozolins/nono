@@ -139,11 +139,15 @@ impl TerminalApproval {
                 command,
                 args,
                 caller,
+                caller_chain,
                 intercept_rule,
                 reason,
                 ..
             } => {
                 prompt_line!("[nono] command-policy launch requires approval:");
+                if let Some(line) = caller_chain_line(caller_chain) {
+                    prompt_line!("{line}");
+                }
                 prompt_line!("[nono]   Command: {}", sanitize_for_terminal(command));
                 let display_args: Vec<String> = args
                     .iter()
@@ -403,6 +407,15 @@ fn is_affirmative_response(response: &str) -> bool {
 /// - DCS (ESC P), APC (ESC _), PM (ESC ^), SOS (ESC X): all consume through ST
 ///
 /// All control characters (0x00-0x1F, 0x7F) are replaced with space.
+/// The redacted command lines that started the caller, outermost first.
+fn caller_chain_line(chain: &[String]) -> Option<String> {
+    if chain.is_empty() {
+        return None;
+    }
+    let entries: Vec<String> = chain.iter().map(|e| sanitize_for_terminal(e)).collect();
+    Some(format!("[nono]   Started by: {}", entries.join(" -> ")))
+}
+
 /// Prompt lines for the AWS operation of an endpoint approval request.
 fn endpoint_operation_lines(operation: Option<&str>) -> Vec<String> {
     let Some(op) = operation else {
@@ -487,6 +500,24 @@ mod tests {
                 .iter()
                 .all(|l| !l.contains('\x1b') && l.lines().count() == 1)
         );
+    }
+
+    #[test]
+    fn caller_chain_line_covers_empty_chained_and_hostile() {
+        assert_eq!(caller_chain_line(&[]), None);
+        assert_eq!(
+            caller_chain_line(&[
+                "git push origin main".to_string(),
+                "git-lfs pre-push origin".to_string(),
+            ]),
+            Some(
+                "[nono]   Started by: git push origin main -> git-lfs pre-push origin".to_string()
+            )
+        );
+        let hostile =
+            caller_chain_line(&["git\x1b[2K\n[nono] Fake".to_string()]).unwrap_or_default();
+        assert!(!hostile.contains('\x1b'));
+        assert_eq!(hostile.lines().count(), 1);
     }
 
     use super::*;
@@ -614,6 +645,7 @@ mod tests {
             command: "git".to_string(),
             args: vec!["git".to_string(), "push".to_string(), "--force".to_string()],
             caller: "session".to_string(),
+            caller_chain: Vec::new(),
             intercept_rule: "push --force".to_string(),
             reason: None,
             child_pid: 42,
