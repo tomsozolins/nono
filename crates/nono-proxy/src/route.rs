@@ -1048,10 +1048,7 @@ fn build_tls_connector(
         // Not a weaker check: it selects a standard verifier by host name.
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(KubeconfigCaVerifier::load(
-                path,
-                base_root_store,
-            )?))
+            .with_custom_certificate_verifier(Arc::new(KubeconfigCaVerifier::load(path)?))
     } else {
         let mut root_store = base_root_store.clone();
         if let Some(ca_path) = ca_path {

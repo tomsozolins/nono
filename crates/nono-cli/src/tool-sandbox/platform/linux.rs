@@ -121,6 +121,8 @@ struct ToolSandboxState {
     deny_paths: Vec<PathBuf>,
     /// `unix://` approval sockets no command sandbox may be able to replace.
     approval_sockets: Vec<(String, PathBuf)>,
+    /// Kubeconfigs that decide upstream trust. No command sandbox may write one.
+    kubeconfigs: Vec<PathBuf>,
     plan: ResolvedToolSandboxPlan,
     shims_by_command: BTreeMap<String, ShimIdentity>,
     credential_handles: BTreeMap<String, ResolvedCredential>,
@@ -282,6 +284,7 @@ impl PreparedToolSandboxRuntime {
             outer_caps,
             deny_paths,
             approval_sockets,
+            kubeconfigs,
             policy_root,
             proxy_credentials,
             reserved_proxy_ports,
@@ -429,6 +432,7 @@ impl PreparedToolSandboxRuntime {
                 outer_caps: outer_caps.clone(),
                 deny_paths: deny_paths.to_vec(),
                 approval_sockets: approval_sockets.to_vec(),
+                kubeconfigs: kubeconfigs.to_vec(),
                 plan,
                 shims_by_command,
                 credential_handles,
@@ -3855,6 +3859,7 @@ fn build_child_caps(
         &caps,
         &state.approval_sockets,
     )?;
+    crate::kubeconfig_guard::protect(&mut caps, &state.kubeconfigs)?;
     Ok(caps)
 }
 
@@ -6674,6 +6679,7 @@ mod tests {
             outer_caps: CapabilitySet::new(),
             deny_paths: Vec::new(),
             approval_sockets: Vec::new(),
+            kubeconfigs: Vec::new(),
             plan: ResolvedToolSandboxPlan {
                 config: CommandPoliciesConfig::default(),
                 resolved: ResolvedCommandBinaries {

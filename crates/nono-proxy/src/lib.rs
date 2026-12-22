@@ -54,6 +54,7 @@ pub use config::ProxyConfig;
 pub use credential::{CredentialLoadOutcome, CredentialStore};
 pub use diagnostic::{ProxyDiagnostic, ProxyDiagnosticCode, ProxyDiagnosticSeverity};
 pub use error::{ProxyError, Result};
+pub use kubeconfig_ca::kubeconfig_path;
 pub use secret_registry::{RegisteredSecret, SecretRegistry};
 pub use server::{ProxyHandle, start};
 pub use token::NonceResolver;

@@ -582,7 +582,7 @@ An individual entry in the `custom_credentials` map is configured as follows:
 | `proxy`             | object          | no          | Optional proxy-side overrides for phantom token parsing. Omitted fields inherit from top-level values. |
 | `env_var`           | string          | URI keys    | Environment variable name for SDK API key. Required when `credential_key` is `op://`, `bw://`, `apple-password://`, `keyring://`, `file://`, or `cmd://`. Optional for `env://`. |
 | `endpoint_rules`    | array           | no          | L7 allow-list of `{"method": "GET", "path": "/**"}` rules. When non-empty, only matching requests are forwarded (default-deny). |
-| `tls_ca`            | string (path)   | no          | Path to a PEM-encoded CA certificate. Use for upstreams with self-signed or private CA certs (e.g. a Kubernetes API server). For many clusters on one wildcard upstream, use `kubeconfig:<absolute path>`: see [Kubernetes cluster CAs](#kubernetes-cluster-cas). |
+| `tls_ca`            | string (path)   | no          | Path to a PEM-encoded CA certificate. Use for upstreams with self-signed or private CA certs (e.g. a Kubernetes API server). To take the CA from a kubeconfig, use `kubeconfig:<absolute path>`: see [Kubernetes cluster CAs](#kubernetes-cluster-cas). |
 | `tls_client_cert`   | string (path)   | no          | Path to a PEM-encoded client certificate for mutual TLS (mTLS). Must be set together with `tls_client_key`. |
 | `tls_client_key`    | string (path)   | no          | Path to the PEM-encoded private key matching `tls_client_cert`. |
 
@@ -590,16 +590,19 @@ An individual entry in the `custom_credentials` map is configured as follows:
 
 #### Kubernetes cluster CAs
 
-`"tls_ca": "kubeconfig:<absolute path>"` takes the CAs from a kubeconfig, so that one route with a wildcard `upstream` can serve many clusters. This fork has it built in: the [official Kubernetes example](https://github.com/nolabs-ai/nono/tree/main/tool-sandbox-examples/kubernetes) uses an external script, `make-proxy-kubeconfig.py`, to write the CA of one cluster to a PEM file.
+`"tls_ca": "kubeconfig:<absolute path>"` takes the CA of the upstream host from a kubeconfig. This fork has it built in: the [official Kubernetes example](https://github.com/nolabs-ai/nono/tree/main/tool-sandbox-examples/kubernetes) uses an external script, `make-proxy-kubeconfig.py`, to write the CA of one cluster to a PEM file.
 
 ```json
-{ "upstream": "https://*.k8s.example.com", "tls_ca": "kubeconfig:/home/user/.kube/config" }
+{ "upstream": "https://cluster-a.k8s.example.com", "tls_ca": "kubeconfig:/home/user/.kube/config" }
 ```
 
-- Each `certificate-authority-data` is trusted only for the host in `server` of the same cluster entry, and replaces the system roots for that host. All other hosts use the system roots only. `certificate-authority` file paths are not read.
+Add one entry for each cluster: the hosts that can get the credential then stay in the reviewed profile. A wildcard `upstream` also works, but then each cluster in the kubeconfig can get the credential.
+
+- nono uses only `server` and `certificate-authority-data` of the cluster entries. It never writes the file, and never uses the `KUBECONFIG` of the caller. `certificate-authority` file paths are not read.
+- A CA is trusted only for the host in `server` of the same entry. A host without an entry is refused, also when it has a public certificate.
 - nono reads the file once, when the proxy starts. After a change, start a new session.
-- A relative path, `~`, or a file that is missing, invalid, or has no usable cluster stops the start. nono never uses the `KUBECONFIG` of the caller.
-- **The file decides which hosts get the credential of the route.** Do not give a sandboxed process or command write access to it or to its directory.
+- A relative path, `~`, or a file that is missing, invalid, writable for other users, or without a usable cluster stops the start.
+- No sandbox of the session can write, replace, or redirect the file, whatever the profile grants. On macOS nono adds deny rules after all other rules. On Linux it refuses a sandbox with a write grant that covers the file, because Landlock cannot deny a path below a granted one.
 
 ### credential_capture
 

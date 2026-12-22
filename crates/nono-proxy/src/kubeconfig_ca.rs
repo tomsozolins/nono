@@ -1,14 +1,16 @@
 //! Upstream TLS trust from a kubeconfig: `tls_ca = "kubeconfig:<absolute path>"`.
 //!
 //! Each cluster CA is trusted only for the host of its own cluster entry, so
-//! that one wildcard route can serve many clusters. The file decides which
-//! hosts get the credential of the route: a sandboxed process must not be able
-//! to write it.
+//! that one route or many can share a kubeconfig. nono only reads the file, and
+//! uses only `server` and `certificate-authority-data` of the cluster entries.
+//! The file decides which server gets the credential of the route, so nono-cli
+//! denies all sandboxes of the session to write it.
 
 use crate::error::{ProxyError, Result};
 use base64::Engine;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -22,7 +24,8 @@ const PREFIX: &str = "kubeconfig:";
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The kubeconfig path of a `tls_ca` value, or `None` if it is a PEM path.
-pub(crate) fn kubeconfig_path(tls_ca: &str) -> Option<&Path> {
+#[must_use]
+pub fn kubeconfig_path(tls_ca: &str) -> Option<&Path> {
     tls_ca.strip_prefix(PREFIX).map(Path::new)
 }
 
@@ -34,8 +37,6 @@ struct Kubeconfig {
 
 #[derive(Deserialize)]
 struct NamedCluster {
-    #[serde(default)]
-    name: String,
     cluster: Cluster,
 }
 
@@ -81,16 +82,16 @@ fn normalize_host(host: &str) -> String {
 }
 
 /// Verifies the host of a cluster entry against the CA of that entry only, as
-/// `kubectl` does, and every other host against the base roots only.
+/// `kubectl` does, and refuses every other host.
 #[derive(Debug)]
 pub(crate) struct KubeconfigCaVerifier {
     by_host: HashMap<String, Arc<WebPkiServerVerifier>>,
-    base: Arc<WebPkiServerVerifier>,
+    algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl KubeconfigCaVerifier {
     /// Read the kubeconfig at `path`. A later change of the file has no effect.
-    pub(crate) fn load(path: &Path, base_roots: &rustls::RootCertStore) -> Result<Self> {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
         let fail = |reason: String| {
             ProxyError::Config(format!("tls_ca kubeconfig '{}': {reason}", path.display()))
         };
@@ -108,7 +109,7 @@ impl KubeconfigCaVerifier {
         })?;
 
         let mut roots_by_host: HashMap<String, rustls::RootCertStore> = HashMap::new();
-        for entry in config.clusters.unwrap_or_default() {
+        for (index, entry) in config.clusters.unwrap_or_default().iter().enumerate() {
             let added = entry.cluster.trust().and_then(|trust| {
                 let Some((host, certs)) = trust else {
                     return Ok(());
@@ -127,9 +128,8 @@ impl KubeconfigCaVerifier {
             });
             if let Err(reason) = added {
                 warn!(
-                    "tls_ca kubeconfig '{}': no trust for cluster '{}': {reason}",
-                    path.display(),
-                    entry.name
+                    "tls_ca kubeconfig '{}': no trust for cluster entry {index}: {reason}",
+                    path.display()
                 );
             }
         }
@@ -145,7 +145,8 @@ impl KubeconfigCaVerifier {
             .collect::<Result<_>>()?;
         Ok(Self {
             by_host,
-            base: webpki(base_roots.clone()).map_err(fail)?,
+            algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
         })
     }
 }
@@ -158,6 +159,13 @@ fn read(path: &Path) -> std::result::Result<Zeroizing<String>, String> {
     let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !metadata.is_file() {
         return Err("not a regular file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return Err("other users can write it".to_string());
+        }
     }
     let mut text = Zeroizing::new(String::new());
     std::fs::File::open(path)
@@ -190,9 +198,14 @@ impl ServerCertVerifier for KubeconfigCaVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let host = normalize_host(&server_name.to_str());
         self.by_host
-            .get(&normalize_host(&server_name.to_str()))
-            .unwrap_or(&self.base)
+            .get(&host)
+            .ok_or_else(|| {
+                rustls::Error::General(format!(
+                    "the kubeconfig has no cluster entry with a CA for {host}"
+                ))
+            })?
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
@@ -202,7 +215,7 @@ impl ServerCertVerifier for KubeconfigCaVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.base.verify_tls12_signature(message, cert, dss)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
@@ -211,11 +224,11 @@ impl ServerCertVerifier for KubeconfigCaVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.base.verify_tls13_signature(message, cert, dss)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.base.supported_verify_schemes()
+        self.algorithms.supported_schemes()
     }
 }
 
@@ -248,23 +261,11 @@ pub(crate) mod tests {
         Arc::new(EphemeralCa::generate().unwrap())
     }
 
-    fn roots(ca: &EphemeralCa) -> rustls::RootCertStore {
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from_pem_slice(ca.cert_pem().as_bytes()).unwrap())
-            .unwrap();
-        roots
-    }
-
-    fn load_with_base(content: &str, base: &EphemeralCa) -> Result<KubeconfigCaVerifier> {
+    fn load(content: &str) -> Result<KubeconfigCaVerifier> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config");
         std::fs::write(&path, content).unwrap();
-        KubeconfigCaVerifier::load(&path, &roots(base))
-    }
-
-    fn load(content: &str) -> Result<KubeconfigCaVerifier> {
-        load_with_base(content, &new_ca())
+        KubeconfigCaVerifier::load(&path)
     }
 
     /// Whether a certificate that `ca` signed for `host` is accepted for `host`.
@@ -291,22 +292,18 @@ pub(crate) mod tests {
 
     #[test]
     fn cluster_ca_is_trusted_only_for_its_own_host() {
-        let (ca_a, ca_b, base) = (new_ca(), new_ca(), new_ca());
+        let (ca_a, ca_b) = (new_ca(), new_ca());
         let content = kubeconfig(&[
             (&format!("https://{HOST_A}"), ca_a.cert_pem()),
             (&format!("https://{HOST_B}:6443/path"), ca_b.cert_pem()),
         ]);
-        let verifier = load_with_base(&content, &base).unwrap();
+        let verifier = load(&content).unwrap();
 
         assert!(accepts(&verifier, &ca_a, HOST_A));
         assert!(accepts(&verifier, &ca_b, HOST_B));
         assert!(!accepts(&verifier, &ca_a, HOST_B));
         assert!(!accepts(&verifier, &ca_b, HOST_A));
-        // A host of the same wildcard without an entry gets the base roots only.
         assert!(!accepts(&verifier, &ca_a, "c.k8s.example.com"));
-        assert!(accepts(&verifier, &base, "c.k8s.example.com"));
-        // As in kubectl, the cluster CA replaces the base roots for its host.
-        assert!(!accepts(&verifier, &base, HOST_A));
     }
 
     #[test]
@@ -384,7 +381,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_bad_path_is_refused() {
-        let base = roots(&new_ca());
         let dir = tempfile::tempdir().unwrap();
         let too_large = dir.path().join("too-large");
         let size = usize::try_from(MAX_BYTES).unwrap();
@@ -398,10 +394,44 @@ pub(crate) mod tests {
             (&dir.path().join("missing"), "No such file"),
             (&too_large, "larger than"),
         ] {
-            let error = KubeconfigCaVerifier::load(path, &base)
-                .unwrap_err()
-                .to_string();
+            let error = KubeconfigCaVerifier::load(path).unwrap_err().to_string();
             assert!(error.contains(reason), "{path:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_host_without_an_entry_does_not_fall_back_to_public_roots() {
+        let content = kubeconfig(&[("https://a.k8s.example.com", new_ca().cert_pem())]);
+        let verifier = load(&content).unwrap();
+        let leaf = CertCache::new(new_ca()).get_or_mint(HOST_B).unwrap();
+        let error = verifier
+            .verify_server_cert(
+                &leaf.cert[0],
+                &[],
+                &ServerName::try_from(HOST_B).unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("no cluster entry"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kubeconfig_that_other_users_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let content = kubeconfig(&[("https://a.k8s.example.com", new_ca().cert_pem())]);
+        std::fs::write(&path, content).unwrap();
+        for (mode, accepted) in [(0o600, true), (0o644, true), (0o620, false), (0o602, false)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                KubeconfigCaVerifier::load(&path).is_ok(),
+                accepted,
+                "{mode:o}"
+            );
         }
     }
 }
