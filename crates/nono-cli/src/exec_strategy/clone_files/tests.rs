@@ -974,6 +974,7 @@ fn tool_gate_with_combined_notifications() -> Result<()> {
                 outer_caps: &caps,
                 deny_paths: &[],
                 approval_sockets: &[],
+                kubeconfigs: &[],
                 policy_root: directory.path(),
                 proxy_credentials: &credentials,
                 reserved_proxy_ports: &Default::default(),
