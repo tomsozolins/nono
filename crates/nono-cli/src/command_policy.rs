@@ -1969,7 +1969,13 @@ fn validate_intercept_matcher(
         );
     }
     if let Some(argv) = &matcher.argv {
-        validate_argv_matcher(label, "invalid_intercept_matcher", argv, true, report);
+        validate_argv_matcher(
+            label,
+            "invalid_intercept_matcher",
+            argv,
+            ArgvMatcherUse::Intercept,
+            report,
+        );
     }
     validate_env_matchers(label, "invalid_intercept_env_matcher", &matcher.env, report);
 }
@@ -2524,28 +2530,47 @@ fn validate_invocation_rule(
     validate_positive_timeout(label, rule.timeout_secs, report);
 
     if let Some(argv) = &rule.argv {
-        validate_argv_matcher(label, "invalid_invocation_matcher", argv, false, report);
+        validate_argv_matcher(
+            label,
+            "invalid_invocation_matcher",
+            argv,
+            ArgvMatcherUse::Invocation,
+            report,
+        );
     }
 
     validate_env_matchers(label, "invalid_invocation_env_matcher", &rule.env, report);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgvMatcherUse {
+    /// Exactly one non-empty matcher.
+    Intercept,
+    /// One or more matchers. Only a single matcher can be empty.
+    Invocation,
 }
 
 fn validate_argv_matcher(
     label: &str,
     code: &'static str,
     argv: &ArgvMatcherConfig,
-    reject_empty_matcher: bool,
+    matcher_use: ArgvMatcherUse,
     report: &mut CommandPolicyValidationReport,
 ) {
     let matcher_count = usize::from(argv.exact.is_some())
         + usize::from(argv.prefix.is_some())
         + usize::from(argv.contains.is_some())
         + usize::from(argv.starts_with.is_some());
-    if matcher_count != 1 {
-        report.error(
+    match matcher_use {
+        ArgvMatcherUse::Intercept if matcher_count != 1 => report.error(
             code,
             format!("{label} must define exactly one argv matcher"),
-        );
+        ),
+        ArgvMatcherUse::Invocation if matcher_count == 0 => report.error(
+            code,
+            format!("{label} must define at least one argv matcher"),
+        ),
+        _ => {}
     }
     for value in argv
         .exact
@@ -2570,7 +2595,7 @@ fn validate_argv_matcher(
             format!("{label} argv starts_with cannot contain an empty string"),
         );
     }
-    if reject_empty_matcher {
+    if matcher_use == ArgvMatcherUse::Intercept || matcher_count > 1 {
         for values in argv
             .exact
             .iter()
@@ -6197,6 +6222,72 @@ mod tests {
                 report.errors
             );
         }
+    }
+
+    fn invocation_matcher_errors(argv: ArgvMatcherConfig) -> Vec<String> {
+        let mut report = CommandPolicyValidationReport::default();
+        validate_invocation_rule(
+            "commands.git.from.session.invocation_policy.deny[0]",
+            "deny",
+            &InvocationRuleConfig {
+                argv: Some(argv),
+                env: BTreeMap::new(),
+                backend: None,
+                reason: None,
+                timeout_secs: None,
+            },
+            &CommandPoliciesConfig::default(),
+            &mut report,
+        );
+        report
+            .errors
+            .into_iter()
+            .filter(|f| f.code == "invalid_invocation_matcher")
+            .map(|f| f.message)
+            .collect()
+    }
+
+    #[test]
+    fn validate_invocation_allows_combined_argv_matchers() {
+        let errors = invocation_matcher_errors(ArgvMatcherConfig {
+            exact: None,
+            prefix: None,
+            contains: Some(vec!["push".to_string()]),
+            starts_with: Some(vec!["--force".to_string()]),
+        });
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+
+    #[test]
+    fn validate_invocation_rejects_missing_argv_matcher() {
+        let errors = invocation_matcher_errors(ArgvMatcherConfig {
+            exact: None,
+            prefix: None,
+            contains: None,
+            starts_with: None,
+        });
+        assert!(
+            errors
+                .iter()
+                .any(|message| message.contains("at least one argv matcher")),
+            "expected missing matcher validation: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn validate_invocation_rejects_empty_matcher_in_combination() {
+        let errors = invocation_matcher_errors(ArgvMatcherConfig {
+            exact: None,
+            prefix: None,
+            contains: Some(vec!["push".to_string()]),
+            starts_with: Some(Vec::new()),
+        });
+        assert!(
+            errors
+                .iter()
+                .any(|message| message.contains("cannot be empty")),
+            "expected empty matcher validation: {errors:?}"
+        );
     }
 
     #[test]
