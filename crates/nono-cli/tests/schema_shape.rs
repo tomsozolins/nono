@@ -1039,6 +1039,55 @@ fn test_schema_rejects_invalid_intercept_argv_matcher_shape() {
     }
 }
 
+fn profile_with_invocation_argv(argv: Value) -> Value {
+    json!({
+        "command_policies": {
+            "commands": {
+                "git": {
+                    "sandbox": {},
+                    "from": {
+                        "session": {
+                            "sandbox": {},
+                            "invocation_policy": {
+                                "approve": [{ "argv": argv }]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn test_schema_allows_combined_invocation_argv_matchers() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    validator
+        .validate(&profile_with_invocation_argv(
+            json!({ "contains": ["push"], "starts_with": ["--force"] }),
+        ))
+        .expect("invocation argv matchers can be combined");
+}
+
+#[test]
+fn test_schema_rejects_invalid_invocation_argv_matcher_shape() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    for argv in [
+        json!({}),
+        json!({ "contains": ["push"], "starts_with": [] }),
+        json!({ "contains": [], "starts_with": ["--force"] }),
+    ] {
+        assert!(
+            validator
+                .validate(&profile_with_invocation_argv(argv.clone()))
+                .is_err(),
+            "schema must reject invocation argv matcher {argv}"
+        );
+    }
+}
+
 #[test]
 fn test_schema_allows_empty_invocation_argv_matcher_for_compatibility() {
     let schema = load_schema();

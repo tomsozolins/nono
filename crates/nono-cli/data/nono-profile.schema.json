@@ -2314,7 +2314,13 @@
     },
     "ArgvMatcherConfig": {
       "type": "object",
+      "description": "Matches when every matcher that is set matches. Each matcher is tested on its own, so their order and position in the arguments are free. A matcher can be an empty array only when it is the only one.",
       "additionalProperties": false,
+      "minProperties": 1,
+      "if": { "minProperties": 2 },
+      "then": {
+        "additionalProperties": { "minItems": 1 }
+      },
       "properties": {
         "exact": {
           "type": "array",

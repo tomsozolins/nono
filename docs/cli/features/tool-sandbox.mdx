@@ -157,7 +157,7 @@ An `intercept` rule may carry an optional `sandbox` (the same object described a
 
 Each `intercept` entry selects an invocation with either legacy `args` or an explicit `match` predicate, then applies an `action`. Rules are evaluated in order; the first match wins. Legacy `args` is a contiguous argument sequence matched within the invocation's arguments (an empty `args` is a catch-all). This lets subcommand rules match after command-global options, such as `git -c foo=bar push --force`. Broad single-argument rules like `["--force"]` match anywhere in the invocation, not only at the subcommand position.
 
-Use `match` when a rule needs an explicit predicate instead of a literal `args` window. `match.argv` accepts the same matcher shapes as `invocation_policy`: `exact`, `prefix`, `contains`, or `starts_with`. `starts_with` is like `contains`, but each token only has to start with its string, for tokens that carry a variable part such as a path. `match.env` checks environment variables after command-sandbox environment filtering, so profiles can mediate out-of-band behavior such as `GIT_SSH_COMMAND` without matching raw host environment state.
+Use `match` when a rule needs an explicit predicate instead of a literal `args` window. `match.argv` accepts exactly one of the `invocation_policy` matchers: `exact`, `prefix`, `contains`, or `starts_with`. `starts_with` is like `contains`, but each token only has to start with its string, for tokens that carry a variable part such as a path. `match.env` checks environment variables after command-sandbox environment filtering, so profiles can mediate out-of-band behavior such as `GIT_SSH_COMMAND` without matching raw host environment state.
 
 ```jsonc
 {
@@ -273,6 +273,18 @@ A command-scoped proxy policy needs an active nono proxy, such as one activated 
 `environment.allow_vars` accepts exact names such as `PATH`, trailing-prefix wildcards such as `AWS_*`, and the bare wildcard `*`. `environment.set_vars` injects static values after filtering; `PATH` and `NONO_*` are reserved.
 
 `invocation_policy` and endpoint policies use the same decision values: `deny`, `approve`, and `allow`. A decision may also route approval with an object such as `{ "decision": "approve", "backend": "terminal", "timeout_secs": 30 }`.
+
+An `invocation_policy` rule can set more than one `argv` matcher. The rule matches only when all of them match. The words of one matcher must be adjacent, but the matchers are independent, so together they match words in any position:
+
+```json
+{
+  "approve": [
+    { "argv": { "contains": ["push"], "starts_with": ["--force"] } }
+  ]
+}
+```
+
+For `git`, this rule asks for `push origin main --force` and `push --force-with-lease=<ref> origin main`, but not for `add --force <path>` or `push origin main`. The match is on words, not on their meaning: a short flag such as `-f` needs its own rule.
 
 ## Command Resolution
 

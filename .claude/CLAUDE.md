@@ -35,3 +35,4 @@ Build by the exact commit, so that the store path is the same as the one home-ma
 | https://github.com/tomsozolins/nono/pull/9 | `starts_with` argv matcher | - | nono can match a part of an argv token |
 | https://github.com/tomsozolins/nono/pull/10 | `network.endpoint_policies` in command sandboxes: `{domain, endpoint_policy}` for hosts of `allow_domain` | - | nono supports endpoint policies in command sandbox networks |
 | https://github.com/tomsozolins/nono/pull/19 | `caller_chain` on command approvals: a "Started by" line with the redacted launch argv of the callers | - | nono shows the commands that started the caller in a command approval |
+| https://github.com/tomsozolins/nono/pull/21 | More than one argv matcher in an `invocation_policy` rule: all of them must match | - | nono can combine argv matchers in one rule |

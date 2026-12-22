@@ -235,6 +235,8 @@ Look under `command_policies.commands.<command>.from.<caller>.invocation_policy`
 
 `invocation_policy` evaluates in this order: `deny`, then `approve`, then `allow`, then `default`. The `argv` matcher compares against the command arguments after the command name, so `gh issue comment 1052` matches `{"argv": {"prefix": ["issue", "comment"]}}`.
 
+The words of one matcher must be adjacent. To match words in any position, set more than one matcher in the same `argv`: the rule matches only when all of them match. For example, `{"argv": {"contains": ["push"], "starts_with": ["--force"]}}` matches `git push origin main --force` and `git push --force-with-lease=<ref> origin main`, but not `git add --force <path>`. An intercept `match.argv` accepts only one matcher.
+
 ```json
 {
   "command_policies": {

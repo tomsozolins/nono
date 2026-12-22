@@ -556,28 +556,24 @@ fn argv_matcher_matches(
     matcher: &crate::command_policy::ArgvMatcherConfig,
     args: &[String],
 ) -> bool {
-    if let Some(exact) = &matcher.exact {
-        return args == exact.as_slice();
-    }
-    if let Some(prefix) = &matcher.prefix {
-        return args.len() >= prefix.len()
-            && prefix
-                .iter()
-                .zip(args.iter())
-                .all(|(expected, actual)| expected == actual);
-    }
-    if let Some(contains) = &matcher.contains {
-        return contains.is_empty()
-            || (args.len() >= contains.len()
-                && args
+    let results = [
+        matcher.exact.as_ref().map(|exact| args == exact.as_slice()),
+        matcher
+            .prefix
+            .as_ref()
+            .map(|prefix| args.starts_with(prefix.as_slice())),
+        matcher.contains.as_ref().map(|contains| {
+            contains.is_empty()
+                || args
                     .windows(contains.len())
-                    .any(|window| window == contains.as_slice()));
-    }
-    if let Some(starts_with) = &matcher.starts_with {
-        let args: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
-        return argv_window_starts_with(starts_with, &args);
-    }
-    false
+                    .any(|window| window == contains.as_slice())
+        }),
+        matcher.starts_with.as_ref().map(|starts_with| {
+            let args: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
+            argv_window_starts_with(starts_with, &args)
+        }),
+    ];
+    results.iter().any(Option::is_some) && results.into_iter().flatten().all(|matched| matched)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1451,6 +1447,94 @@ mod intercept_tests {
             evaluate_invocation_policy(&policy, &argv("stop 'a/b'"), &[])?,
             InvocationPolicyOutcome::Deny { .. }
         ));
+        Ok(())
+    }
+
+    fn approve_policy_for_argv(argv: ArgvMatcherConfig) -> InvocationPolicyConfig {
+        InvocationPolicyConfig {
+            default: PolicyDecisionConfig::Decision(PolicyDecision::Allow),
+            approve: vec![InvocationRuleConfig {
+                argv: Some(argv),
+                env: BTreeMap::new(),
+                backend: None,
+                reason: None,
+                timeout_secs: None,
+            }],
+            deny: Vec::new(),
+            allow: Vec::new(),
+        }
+    }
+
+    fn asks_for_approval(policy: &InvocationPolicyConfig, args: &[&str]) -> nono::Result<bool> {
+        let argv: Vec<Vec<u8>> = std::iter::once("git")
+            .chain(args.iter().copied())
+            .map(|arg| arg.as_bytes().to_vec())
+            .collect();
+        Ok(matches!(
+            evaluate_invocation_policy(policy, &argv, &[])?,
+            InvocationPolicyOutcome::Approve { .. }
+        ))
+    }
+
+    #[test]
+    fn invocation_policy_requires_all_argv_matchers() -> nono::Result<()> {
+        let policy = approve_policy_for_argv(ArgvMatcherConfig {
+            exact: None,
+            prefix: None,
+            contains: Some(vec!["push".to_string()]),
+            starts_with: Some(vec!["--force".to_string()]),
+        });
+
+        for args in [
+            &["push", "origin", "x", "--force"][..],
+            &["push", "--force-with-lease=x", "origin", "x"],
+            &["-C", "dir", "push", "--force"],
+            &["--force", "push"],
+        ] {
+            assert!(asks_for_approval(&policy, args)?, "must ask: {args:?}");
+        }
+        for args in [
+            &["add", "--force", "x"][..],
+            &["push", "origin", "x"],
+            &["pushx", "--force"],
+            &[],
+        ] {
+            assert!(!asks_for_approval(&policy, args)?, "must not ask: {args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invocation_policy_combines_prefix_and_exact_with_other_matchers() -> nono::Result<()> {
+        let prefix = approve_policy_for_argv(ArgvMatcherConfig {
+            exact: None,
+            prefix: Some(vec!["push".to_string()]),
+            contains: Some(vec!["origin".to_string()]),
+            starts_with: None,
+        });
+        assert!(asks_for_approval(&prefix, &["push", "-q", "origin"])?);
+        assert!(!asks_for_approval(&prefix, &["push", "-q", "other"])?);
+        assert!(!asks_for_approval(&prefix, &["fetch", "origin"])?);
+
+        let exact = approve_policy_for_argv(ArgvMatcherConfig {
+            exact: Some(vec!["push".to_string(), "origin".to_string()]),
+            prefix: None,
+            contains: Some(vec!["--force".to_string()]),
+            starts_with: None,
+        });
+        assert!(!asks_for_approval(&exact, &["push", "origin"])?);
+        Ok(())
+    }
+
+    #[test]
+    fn invocation_policy_without_argv_matcher_does_not_match() -> nono::Result<()> {
+        let policy = approve_policy_for_argv(ArgvMatcherConfig {
+            exact: None,
+            prefix: None,
+            contains: None,
+            starts_with: None,
+        });
+        assert!(!asks_for_approval(&policy, &["push"])?);
         Ok(())
     }
 
