@@ -123,6 +123,9 @@
         ];
         shellHook = ''
           export CARGO_HOME="$PWD/.cargo-home"
+          # The Nix SDK has no python3, so Apple's /usr/bin/python3 fails with it.
+          # SDKROOT still selects the SDK for the compiler.
+          unset DEVELOPER_DIR
         '';
       };
     });
