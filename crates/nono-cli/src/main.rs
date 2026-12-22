@@ -40,6 +40,7 @@ mod instruction_deny;
 #[cfg(target_os = "linux")]
 mod isolation;
 mod jsonc;
+mod kubeconfig_guard;
 mod launch_runtime;
 #[cfg(target_os = "linux")]
 mod lineage_cgroup;

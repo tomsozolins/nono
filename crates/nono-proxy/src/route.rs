@@ -15,6 +15,7 @@ use crate::config::{
     SpiffeAuthConfig,
 };
 use crate::error::{ProxyError, Result};
+use crate::kubeconfig_ca::{KubeconfigCaVerifier, kubeconfig_path};
 use crate::token::PhantomTemplate;
 use nono::undo::{NetworkAuditAuthMechanism, NetworkAuditInjectionMode};
 use rustls::pki_types::pem::PemObject;
@@ -1037,18 +1038,24 @@ fn build_tls_connector(
     client_cert_path: Option<&str>,
     client_key_path: Option<&str>,
 ) -> Result<(tokio_rustls::TlsConnector, Arc<rustls::ClientConfig>)> {
-    let mut root_store = base_root_store.clone();
-
-    if let Some(ca_path) = ca_path {
-        add_ca_file_to_store(&mut root_store, ca_path)?;
-    }
-
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .map_err(|e| ProxyError::Config(format!("TLS config error: {}", e)))?
-    .with_root_certificates(root_store);
+    .map_err(|e| ProxyError::Config(format!("TLS config error: {}", e)))?;
+
+    let builder = if let Some(path) = ca_path.and_then(kubeconfig_path) {
+        // Not a weaker check: it selects a standard verifier by host name.
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(KubeconfigCaVerifier::load(path)?))
+    } else {
+        let mut root_store = base_root_store.clone();
+        if let Some(ca_path) = ca_path {
+            add_ca_file_to_store(&mut root_store, ca_path)?;
+        }
+        builder.with_root_certificates(root_store)
+    };
 
     // Add client certificate for mTLS if provided
     let tls_config = match (client_cert_path, client_key_path) {
@@ -2482,6 +2489,24 @@ AAAAMB8GA1UdIwQYMBaAFAAAAAAAAAAAAAAAAAAAAAAAAAAAADAPBgNVHRMBAf8E
 BTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 AAAAAAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 -----END CERTIFICATE-----";
+
+    #[tokio::test]
+    async fn kubeconfig_tls_ca_with_a_bad_path_fails_at_route_load() {
+        for tls_ca in [
+            "kubeconfig:kube/config",
+            "kubeconfig:~/.kube/config",
+            "kubeconfig:/nonexistent/kube/config",
+            "kubeconfig+env:/nonexistent/kube/config",
+        ] {
+            let route = RouteConfig {
+                prefix: "k8s".to_string(),
+                upstream: "https://*.k8s.example.com".to_string(),
+                tls_ca: Some(tls_ca.to_string()),
+                ..Default::default()
+            };
+            assert!(RouteStore::load(&[route]).await.is_err(), "{tls_ca}");
+        }
+    }
 
     #[test]
     fn test_build_tls_connector_with_valid_ca() {

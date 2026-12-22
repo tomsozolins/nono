@@ -1268,7 +1268,7 @@
             { "type": "string" },
             { "type": "null" }
           ],
-          "description": "Path to a PEM-encoded CA certificate file for upstream TLS. When set, the proxy trusts this CA in addition to system roots. Required for upstreams with self-signed or private CA certificates (e.g. a Kubernetes API server). Supports tilde (~) expansion."
+          "description": "Path to a PEM-encoded CA certificate file for upstream TLS. When set, the proxy trusts this CA in addition to system roots. Required for upstreams with self-signed or private CA certificates (e.g. a Kubernetes API server). Supports tilde (~) expansion. 'kubeconfig:<absolute path>' instead trusts the inline CA of each cluster entry of that kubeconfig, only for the host of that entry, and refuses other hosts. No sandbox of the session can write that file."
         },
         "tls_client_cert": {
           "oneOf": [
@@ -1834,7 +1834,7 @@
         },
         "tls_ca": {
           "type": "string",
-          "description": "Optional PEM CA bundle used by proxy credentials for upstream TLS verification."
+          "description": "Optional PEM CA bundle used by proxy credentials for upstream TLS verification. 'kubeconfig:<absolute path>' instead trusts the inline CA of each cluster entry of that kubeconfig, only for the host of that entry, and refuses other hosts. No sandbox of the session can write that file."
         },
         "tls_client_cert": {
           "type": "string",

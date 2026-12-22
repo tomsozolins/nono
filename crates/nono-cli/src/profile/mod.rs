@@ -353,6 +353,9 @@ pub struct CustomCredentialDef {
     /// Supports absolute paths and tilde (`~/…`) expansion. Relative paths
     /// resolve against the working directory; prefer absolute paths to avoid
     /// ambiguity.
+    ///
+    /// `kubeconfig:<absolute path>` instead trusts the CA of each cluster entry
+    /// of that kubeconfig, only for the host of that entry.
     #[serde(default)]
     pub tls_ca: Option<String>,
 

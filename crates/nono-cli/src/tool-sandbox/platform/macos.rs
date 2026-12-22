@@ -169,6 +169,8 @@ struct ToolSandboxState {
     deny_paths: Vec<PathBuf>,
     /// `unix://` approval sockets no command sandbox may be able to replace.
     approval_sockets: Vec<(String, PathBuf)>,
+    /// Kubeconfigs that decide upstream trust. No command sandbox may write one.
+    kubeconfigs: Vec<PathBuf>,
     /// The agent's deny paths paired with the bypass_protection paths that lift
     /// them. A command policy's own keychain grant is authorized against this,
     /// so a mediated command can never exceed the agent's keychain authority.
@@ -298,6 +300,7 @@ impl PreparedToolSandboxRuntime {
             outer_caps,
             deny_paths,
             approval_sockets,
+            kubeconfigs,
             bypass_protection_paths,
             policy_root,
             proxy_credentials,
@@ -383,6 +386,7 @@ impl PreparedToolSandboxRuntime {
                 outer_caps: outer_caps.clone(),
                 deny_paths: deny_paths.to_vec(),
                 approval_sockets: approval_sockets.to_vec(),
+                kubeconfigs: kubeconfigs.to_vec(),
                 deny_policy,
                 keychain_deny_rules,
                 keychain_db_forms,
@@ -3313,6 +3317,7 @@ fn build_child_caps(
         &caps,
         &state.approval_sockets,
     )?;
+    crate::kubeconfig_guard::protect(&mut caps, &state.kubeconfigs)?;
     Ok(caps)
 }
 
@@ -5892,6 +5897,7 @@ mod tests {
             outer_caps: CapabilitySet::new(),
             deny_paths: Vec::new(),
             approval_sockets: Vec::new(),
+            kubeconfigs: Vec::new(),
             deny_policy: crate::policy::EffectiveDenyPolicy::new(&[], &[]),
             keychain_deny_rules: Vec::new(),
             keychain_db_forms: Vec::new(),
@@ -9646,6 +9652,27 @@ mod tests {
         let binary = test_binary("sh", Path::new("/bin/sh")).expect("binary");
         let request = request_with_env(Vec::new());
         build_child_caps(state, &binary, policy, &request, &state.shim_dir, "review")
+    }
+
+    #[test]
+    fn child_caps_deny_kubeconfig_writes_after_the_raw_rules() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let raw = "(allow file-write*)";
+        let (mut state, _listener, policy) = command_bypass_state(
+            &fixture,
+            &serde_json::json!({
+                "fs_write": [fixture.home],
+                "unsafe_macos_seatbelt_rules": [raw]
+            }),
+        );
+        let kubeconfig = fixture.home.join("kubeconfig");
+        state.kubeconfigs = vec![kubeconfig.clone()];
+
+        let caps = child_caps_for(&state, &policy).expect("child caps");
+        let position = |rule: &str| caps.platform_rules().iter().position(|r| r == rule);
+        let deny = format!("(deny file-write* (literal \"{}\"))", kubeconfig.display());
+        assert!(position(raw).is_some());
+        assert!(position(&deny) > position(raw), "the last rule wins");
     }
 
     #[test]

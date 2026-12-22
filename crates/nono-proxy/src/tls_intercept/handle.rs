@@ -5114,6 +5114,159 @@ mod tests {
         }
     }
 
+    /// One wildcard route with a kubeconfig: endpoint policy, credential
+    /// injection and `kubectl exec` work, but only for the listed cluster.
+    #[tokio::test]
+    async fn kubeconfig_wildcard_route_serves_only_the_listed_cluster() {
+        use crate::kubeconfig_ca::tests::kubeconfig;
+        use crate::tls_intercept::ca::EphemeralCa;
+        use tokio::io::AsyncReadExt;
+
+        const LISTED: &str = "listed.k8s.example.com";
+        const UNLISTED: &str = "unlisted.k8s.example.com";
+        const EXEC: &str = "/api/v1/namespaces/dev/pods/web/exec";
+        crate::filter::TEST_HOSTS.lock().unwrap().extend(
+            [LISTED, UNLISTED].map(|h| (h.to_string(), std::net::Ipv4Addr::LOCALHOST.into())),
+        );
+
+        // One CA signs both hosts, so only the kubeconfig entry differs.
+        let ca = Arc::new(EphemeralCa::generate().unwrap());
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            crate::tls_intercept::acceptor::build_server_config(
+                Arc::new(CertCache::new(Arc::clone(&ca))),
+                false,
+            )
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&heads);
+        let upstream = tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                let Ok(mut tls) = acceptor.accept(sock).await else {
+                    continue;
+                };
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = tls.read_u8().await else {
+                        break;
+                    };
+                    head.push(byte);
+                }
+                if head.is_empty() {
+                    continue;
+                }
+                let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                let response = if head.contains("upgrade: websocket") {
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {RFC6455_ACCEPT}\r\n\r\nexec-output"
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .to_string()
+                };
+                seen.lock().unwrap().push(head);
+                tls.write_all(response.as_bytes()).await.unwrap();
+                tls.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            kubeconfig(&[(&format!("https://{LISTED}:{port}"), ca.cert_pem())]),
+        )
+        .unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "real-token").unwrap();
+        let routes: Vec<crate::config::RouteConfig> = vec![
+            serde_json::from_value(serde_json::json!({
+                "prefix": "k8s",
+                "upstream": format!("https://*.k8s.example.com:{port}"),
+                "credential_key": format!("file://{}", token.display()),
+                "credential_format": "Bearer {}",
+                "tls_ca": format!("kubeconfig:{}", config.display()),
+                "upgrades": [{"path": "/api/v1/namespaces/*/pods/*/exec"}],
+                "endpoint_policy": {
+                    "default": {"decision": "deny"},
+                    "allow": [{"method": "GET", "path": "/api/v1/namespaces/*/pods/**"}]
+                }
+            }))
+            .unwrap(),
+        ];
+        let connector = test_default_h2_connector();
+        let route_store = Arc::new(RouteStore::load(&routes).await.unwrap());
+        let credential_store = Arc::new(
+            CredentialStore::load_with_diagnostics(&routes, &connector, None)
+                .await
+                .unwrap()
+                .store,
+        );
+        let session_token = Zeroizing::new("session-token".to_string());
+        let filter = ProxyFilter::allow_all();
+
+        let send = async |host: &str, path: &str, extra: &str| {
+            let mut ctx = test_intercept_ctx(&session_token, &connector, &filter);
+            ctx.host = host;
+            ctx.port = port;
+            ctx.route_store = Arc::clone(&route_store);
+            ctx.credential_store = Arc::clone(&credential_store);
+            let (mut client, mut server) = tokio::io::duplex(16384);
+            client
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer session-token\r\n{extra}\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            client.shutdown().await.unwrap();
+            // The status that the client gets is the result to check.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                handle_inner_request(&mut server, &ctx),
+            )
+            .await
+            .unwrap();
+            drop(server);
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            String::from_utf8(response).unwrap()
+        };
+        let websocket = format!(
+            "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {RFC6455_CLIENT_KEY}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+        );
+
+        let response = send(LISTED, "/api/v1/namespaces/dev/pods/web", "").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let response = send(LISTED, EXEC, &websocket).await;
+        assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+        assert!(response.ends_with("exec-output"), "{response}");
+        {
+            let heads = heads.lock().unwrap();
+            assert_eq!(heads.len(), 2);
+            for head in heads.iter() {
+                assert!(head.contains("authorization: bearer real-token"), "{head}");
+                assert!(!head.contains("session-token"), "{head}");
+            }
+        }
+
+        let response = send(LISTED, "/api/v1/namespaces/dev/secrets/web", "").await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        let response = send(UNLISTED, "/api/v1/namespaces/dev/pods/web", "").await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+        let response = send(UNLISTED, EXEC, &websocket).await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+        assert_eq!(
+            heads.lock().unwrap().len(),
+            2,
+            "a denied request or an unlisted cluster must not get the credential"
+        );
+        upstream.abort();
+    }
+
     #[tokio::test]
     async fn websocket_tunnel_forwards_buffered_bytes_and_relays_handshake() {
         use std::time::Duration;

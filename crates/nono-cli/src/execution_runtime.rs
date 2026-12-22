@@ -408,6 +408,19 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         )
     };
 
+    // Under a host supervisor the host reads them, on its own filesystem.
+    let kubeconfigs = if flags.host.is_some() {
+        Vec::new()
+    } else {
+        crate::kubeconfig_guard::configured_kubeconfigs(
+            network
+                .proxy_options()
+                .and_then(|proxy| proxy.credentials.as_ref())
+                .map(|intent| &intent.custom_credentials),
+            flags.command_policies.as_ref(),
+        )
+    };
+
     // One registry per session collects every credential value nono resolves
     // so the supervisor can redact it from terminal recordings (NEP-0010
     // §3.1). Environment credentials are registered before any proxy starts;
@@ -505,6 +518,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 outer_caps: &caps,
                 deny_paths: &deny_paths,
                 approval_sockets: &approval_sockets,
+                kubeconfigs: &kubeconfigs,
                 policy_root: &requested_workdir,
                 proxy_credentials: &tool_sandbox_proxy_credentials,
                 reserved_proxy_ports: &reserved_proxy_ports,
@@ -543,6 +557,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 outer_caps: &caps,
                 deny_paths: &deny_paths,
                 approval_sockets: &approval_sockets,
+                kubeconfigs: &kubeconfigs,
                 bypass_protection_paths: &flags.bypass_protection_paths,
                 policy_root: &requested_workdir,
                 proxy_credentials: &tool_sandbox_proxy_credentials,
@@ -594,6 +609,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
     // `caps` is final here: the proxy and tool-sandbox grants are in. Check
     // before the sandbox applies and before any approval can be requested.
     crate::approval_runtime::reject_child_replaceable_approval_sockets(&caps, &approval_sockets)?;
+    crate::kubeconfig_guard::protect(&mut caps, &kubeconfigs)?;
 
     apply_pre_fork_sandbox(
         strategy,
@@ -920,11 +936,13 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                     ),
                 ),
             };
+            // An approval during the session must not open a kubeconfig either.
+            let supervisor_deny_paths = [deny_paths.as_slice(), &kubeconfigs].concat();
             let exit_result = execute_supervised_runtime(SupervisedRuntimeContext {
                 session_socket_auth: flags.session_socket_auth,
                 config: &config,
                 caps: &caps,
-                deny_paths: &deny_paths,
+                deny_paths: &supervisor_deny_paths,
                 command: &command_display,
                 session,
                 rollback,

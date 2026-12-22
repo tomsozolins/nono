@@ -874,6 +874,9 @@ pub struct RouteConfig {
     /// when connecting to the upstream for this route. This is required for
     /// upstreams that use self-signed or private CA certificates (e.g.,
     /// Kubernetes API servers).
+    ///
+    /// `kubeconfig:<absolute path>` instead trusts the CA of each cluster entry
+    /// of that kubeconfig, only for the host of that entry.
     #[serde(default)]
     pub tls_ca: Option<String>,
 
