@@ -30,6 +30,7 @@ Build by the exact commit, so that the store path is the same as the one home-ma
 | https://github.com/tomsozolins/nono/pull/2 | Read the operation of a dotted `X-Amz-Target` (CloudTrail) | - | nono reads the operation of a dotted `X-Amz-Target` |
 | https://github.com/tomsozolins/nono/pull/5 | Show the agent as blocked during a terminal approval, plus the root record | https://github.com/nolabs-ai/nono/pull/2459 | a nono or Herdr release shows the agent as blocked during a nono prompt |
 | https://github.com/tomsozolins/nono/pull/6 | `session_choices` on terminal approval backends (stacked on #5) | - | nono has an option for the session choices |
+| https://github.com/tomsozolins/nono/pull/27 | `session_choices` is off by default: every terminal approval asks `[y/N]` (needs #6) | - | #6 is dropped, or nono asks `[y/N]` by default |
 | https://github.com/tomsozolins/nono/pull/7 | WebSocket `upgrades` on custom credential routes | https://github.com/nolabs-ai/nono/pull/2451 | a nono release includes upstream PR 2451 |
 | https://github.com/tomsozolins/nono/pull/8 | `upgrades` on command policy credentials (stacked on #7) | https://github.com/nolabs-ai/nono/issues/2396 | nono supports `upgrades` on command policy credentials |
 | https://github.com/tomsozolins/nono/pull/9 | `starts_with` argv matcher | - | nono can match a part of an argv token |
