@@ -1718,6 +1718,9 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     (status, Vec::new(), Vec::new(), Vec::new())
                 };
 
+            // Before the pty drain below: a tool can hold the terminal open.
+            crate::tool_sandbox::stop_children_at_session_end();
+
             drop(session_check_in);
             drop(relay_registration);
 
@@ -2832,6 +2835,7 @@ struct SignalForwardingGuard;
 
 impl Drop for SignalForwardingGuard {
     fn drop(&mut self) {
+        crate::tool_sandbox::stop_children_at_session_end();
         clear_signal_forwarding_target();
     }
 }

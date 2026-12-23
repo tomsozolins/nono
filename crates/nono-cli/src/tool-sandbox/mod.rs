@@ -54,6 +54,9 @@ pub(crate) fn signal_relay_write_fd() -> i32 {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn stop_signal_relay() {}
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn stop_children_at_session_end() {}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod audit_context;
 // Unconditional: readers of an event log classify decisions on every platform,
@@ -669,5 +672,6 @@ mod macos;
 pub(crate) use macos::{
     PreparedToolSandboxRuntime, log_main_total, maybe_run_internal_tool_sandbox_entrypoint,
     record_main_start, resume_mediated_children, signal_active_children_in_pgroup,
-    signal_relay_write_fd, stop_active_children_in_pgroup, stop_signal_relay,
+    signal_relay_write_fd, stop_active_children_in_pgroup, stop_children_at_session_end,
+    stop_signal_relay,
 };
