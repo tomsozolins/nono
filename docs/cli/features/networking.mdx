@@ -198,9 +198,10 @@ inherited. Remove the hard block to use approval-only networking, or remove the
 backends to keep all networking blocked. The explicit `--allow-net` override
 clears the profile's block, allowlist, and approval settings instead.
 
-Terminal prompts offer *Deny once*, *Allow once*, *Always allow*, and *Always
-deny*. Once decisions apply only to the current attempt. Always decisions are
-cached for the same host and port until the proxy session ends. An empty or
+Terminal prompts ask `[y/N]`, and the answer applies only to the current attempt.
+With `"session_choices": true` on the terminal backend, they also offer *Always
+allow* and *Always deny*. Always decisions are cached for the same host and port
+until the proxy session ends. An empty or
 unrecognized answer denies the request. Terminal `timeout_secs` defaults to
 600 seconds and includes prompt-queue waiting, anti-typeahead delay, and reading
 the answer. Expiry denies, restores terminal state, and releases the prompt
