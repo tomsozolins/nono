@@ -82,7 +82,13 @@ impl LauncherCommand {
             self.parent.write_all(&challenge)?;
             self.parent
                 .write_all(&(self.payload.len() as u32).to_be_bytes())?;
-            self.parent.write_all(&self.payload)
+            self.parent.write_all(&self.payload)?;
+            // The launcher checks this endpoint again after it reads the payload.
+            // Wait until it closes its end, because the caller may drop ours.
+            match self.parent.read(&mut [0u8; 1])? {
+                0 => Ok(()),
+                _ => Err(std::io::Error::other("unexpected data from the launcher")),
+            }
         })();
         if let Err(error) = result {
             let _ = child.kill();

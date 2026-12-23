@@ -75,6 +75,26 @@ fn hands_off_permissions_once_without_exposing_the_channel_to_the_tool() {
 }
 
 #[test]
+fn the_supervisor_may_drop_the_launcher_right_after_the_spawn() {
+    for _ in 0..20 {
+        let mut launcher = prepare_launcher_command(&spec()).expect("launcher");
+        launcher
+            .args(["--exact", CHILD_TEST, "--nocapture"])
+            .env("HANDOFF_TEST_EXPECT", "success")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = launcher.spawn().expect("handoff");
+        drop(launcher);
+        let output = child.wait_with_output().expect("child");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn descriptors_leaked_by_a_concurrent_request_do_not_reach_the_tool() {
     let mut fds = [-1; 2];
     // SAFETY: `fds` is a valid two-element buffer for pipe(2).
