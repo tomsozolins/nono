@@ -61,7 +61,7 @@ fn descriptor_capacity(bytes: i32) -> Result<usize> {
     Ok(count.saturating_add(16).min(MAX_FDS))
 }
 
-fn descriptors(pid: i32) -> Result<Vec<libc::proc_fdinfo>> {
+pub(crate) fn descriptors(pid: i32) -> Result<Vec<libc::proc_fdinfo>> {
     // SAFETY: a null buffer with size zero requests only the required size.
     let bytes =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };

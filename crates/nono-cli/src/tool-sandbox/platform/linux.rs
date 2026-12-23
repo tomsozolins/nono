@@ -4844,18 +4844,12 @@ impl OutputRelayResult {
 }
 
 fn create_pipe(stream_name: &str) -> Result<(OwnedFd, OwnedFd)> {
-    let mut pipe_fds = [-1i32; 2];
-    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-        return Err(NonoError::SandboxInit(format!(
-            "command-mediation brokered stdio {stream_name} pipe() failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: pipe() returned fresh file descriptors.
-    let read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-    // SAFETY: pipe() returned fresh file descriptors.
-    let write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-    Ok((read, write))
+    let (read, write) = std::io::pipe().map_err(|err| {
+        NonoError::SandboxInit(format!(
+            "command-mediation brokered stdio {stream_name} pipe() failed: {err}"
+        ))
+    })?;
+    Ok((read.into(), write.into()))
 }
 
 fn relay_limited_output(
@@ -5006,18 +5000,10 @@ fn launch_child_with_capture(
     stdio: StdioFds,
 ) -> Result<(i32, Vec<u8>)> {
     use std::io::Read;
-    use std::os::unix::io::FromRawFd;
 
-    let mut pipe_fds = [-1i32; 2]; // [read_end, write_end]
-    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-        return Err(NonoError::SandboxInit(format!(
-            "command-mediation Capture: pipe() failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: pipe() returned fresh file descriptors above.
-    let pipe_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-    let pipe_write = unsafe { File::from_raw_fd(pipe_fds[1]) };
+    let (pipe_read, pipe_write) = std::io::pipe().map_err(|err| {
+        NonoError::SandboxInit(format!("command-mediation Capture: pipe() failed: {err}"))
+    })?;
 
     let mut command = prepare_launcher_command(state, &spec)?;
     command
@@ -5038,8 +5024,7 @@ fn launch_child_with_capture(
     track_spawned_child(state, command_name, launch_caller, origin, &mut child)?;
 
     let mut captured = Vec::new();
-    let mut pipe_reader =
-        std::io::BufReader::new(File::from(pipe_read)).take((MAX_CAPTURE_STDOUT as u64) + 1);
+    let mut pipe_reader = std::io::BufReader::new(pipe_read).take((MAX_CAPTURE_STDOUT as u64) + 1);
     let read_result = pipe_reader.read_to_end(&mut captured);
     // Drop the reader (closes the read end) before waiting.
     drop(pipe_reader);

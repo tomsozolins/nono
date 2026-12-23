@@ -314,13 +314,16 @@ fn set_cloexec(fd: &OwnedFd) -> Result<()> {
     Ok(())
 }
 
+fn recv_cloexec_fd(stream: &UnixStream) -> Result<OwnedFd> {
+    let fd = recv_fd_via_socket(stream.as_raw_fd())?;
+    set_cloexec(&fd)?;
+    Ok(fd)
+}
+
 pub(crate) fn recv_stdio_fds(stream: &UnixStream) -> Result<StdioFds> {
-    let stdin = recv_fd_via_socket(stream.as_raw_fd())?;
-    let stdout = recv_fd_via_socket(stream.as_raw_fd())?;
-    let stderr = recv_fd_via_socket(stream.as_raw_fd())?;
-    set_cloexec(&stdin)?;
-    set_cloexec(&stdout)?;
-    set_cloexec(&stderr)?;
+    let stdin = recv_cloexec_fd(stream)?;
+    let stdout = recv_cloexec_fd(stream)?;
+    let stderr = recv_cloexec_fd(stream)?;
     Ok(StdioFds {
         stdin,
         stdout,

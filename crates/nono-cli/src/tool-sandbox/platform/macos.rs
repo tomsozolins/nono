@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -4382,16 +4382,12 @@ impl OutputRelayResult {
 }
 
 fn create_pipe(stream_name: &str) -> Result<(OwnedFd, OwnedFd)> {
-    let mut pipe_fds = [-1i32; 2];
-    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-        return Err(NonoError::SandboxInit(format!(
-            "command-mediation brokered stdio {stream_name} pipe() failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-    let write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-    Ok((read, write))
+    let (read, write) = std::io::pipe().map_err(|err| {
+        NonoError::SandboxInit(format!(
+            "command-mediation brokered stdio {stream_name} pipe() failed: {err}"
+        ))
+    })?;
+    Ok((read.into(), write.into()))
 }
 
 fn relay_limited_output(
@@ -4542,15 +4538,9 @@ fn launch_child_with_capture(
     spec: ToolSandboxChildLaunchSpec,
     stdio: StdioFds,
 ) -> Result<(i32, Vec<u8>)> {
-    let mut pipe_fds = [-1i32; 2];
-    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-        return Err(NonoError::SandboxInit(format!(
-            "command-mediation Capture: pipe() failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let pipe_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-    let pipe_write = unsafe { File::from_raw_fd(pipe_fds[1]) };
+    let (pipe_read, pipe_write) = std::io::pipe().map_err(|err| {
+        NonoError::SandboxInit(format!("command-mediation Capture: pipe() failed: {err}"))
+    })?;
 
     let mut command = prepare_mediated_command(&spec)?;
     command
@@ -4571,8 +4561,7 @@ fn launch_child_with_capture(
     )?;
 
     let mut captured = Vec::new();
-    let mut pipe_reader =
-        std::io::BufReader::new(File::from(pipe_read)).take((MAX_CAPTURE_STDOUT as u64) + 1);
+    let mut pipe_reader = std::io::BufReader::new(pipe_read).take((MAX_CAPTURE_STDOUT as u64) + 1);
     let read_result = pipe_reader.read_to_end(&mut captured);
     drop(pipe_reader);
 

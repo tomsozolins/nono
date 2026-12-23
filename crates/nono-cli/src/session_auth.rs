@@ -8,6 +8,8 @@ use std::os::fd::RawFd;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::descriptors;
 
 const MAX_ANCESTRY: usize = 128;
 
