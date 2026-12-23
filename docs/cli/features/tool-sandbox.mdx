@@ -388,6 +388,7 @@ The cost is that a mediated command has **no controlling terminal**, and cannot 
 
 - `open("/dev/tty")` fails with `ENXIO`. A command that reads a secret straight from the terminal — `ssh` asking for a passphrase, `git` with a terminal credential helper — fails instead of prompting. Supply those through `credentials`, an `askpass` helper, or an agent socket rather than an interactive prompt.
 - The kernel delivers it no terminal job-control signals. nono relays Ctrl-C, Ctrl-\\, Ctrl-Z and terminal hangup to mediated commands itself, so interrupting and suspending a session still reaches them, but a mediated command cannot read or set the terminal's foreground process group.
+- The kernel does not stop it together with the session. nono does: a mediated command gets `SIGTERM` when its caller's process was killed or when the session ends, and `SIGKILL` if it still runs 10 seconds after the session end. A daemon, whose launcher has exited, keeps running. If nono itself is killed with `SIGKILL`, it cannot stop anything.
 
 nono's own interactive prompts (command approval, profile save) run in the supervisor, which keeps the terminal, and are unaffected.
 

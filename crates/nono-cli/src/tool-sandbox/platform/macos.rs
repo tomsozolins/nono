@@ -134,6 +134,11 @@ struct ActiveChild {
     requester_identity: Option<DaemonIdentity>,
     /// The requester's session at request time.
     requester_sid: Option<u32>,
+    /// The requester was gone at the last watch pass.
+    abandoned: bool,
+    /// A termination signal already reached the child, so it may be shutting
+    /// down. Many tools abort their cleanup on a second one.
+    stop_signalled: bool,
 }
 
 struct ChildLaunchResult {
@@ -190,6 +195,9 @@ struct ToolSandboxState {
     scoped_proxy_env_vars: BTreeMap<String, Vec<(String, String)>>,
     reserved_proxy_ports: BTreeSet<u16>,
     active_children: Mutex<HashMap<u32, ActiveChild>>,
+    /// The session has ended: no child may start any more. Changes only while
+    /// `active_children` is locked.
+    session_ended: AtomicBool,
     /// Every child this runtime launched, kept after exit so the sandbox log
     /// collector can attribute a command sandbox's denials to its command.
     mediated_pids: crate::sandbox_log::MediatedPids,
@@ -398,6 +406,7 @@ impl PreparedToolSandboxRuntime {
                 scoped_proxy_env_vars: scoped_proxy_env_vars.clone(),
                 reserved_proxy_ports: reserved_proxy_ports.clone(),
                 active_children: Mutex::new(HashMap::new()),
+                session_ended: AtomicBool::new(false),
                 mediated_pids: crate::sandbox_log::MediatedPids::default(),
                 lineage,
                 session_lineage: SessionLineage::default(),
@@ -546,6 +555,7 @@ impl PreparedToolSandboxRuntime {
         start_signal_relay_thread();
         self.spawn_url_listener(session_root_pid, session_id, audit_recorder.clone());
         let state = Arc::clone(&self.inner);
+        start_requester_watch_thread(&state);
         let listener = Arc::clone(&self.listener);
         let session_id = session_id.to_string();
         std::thread::spawn(move || {
@@ -2808,6 +2818,12 @@ fn track_child_with_origin(
     let mut map = state.active_children.lock().map_err(|_| {
         NonoError::SandboxInit("command-mediation pid map lock poisoned".to_string())
     })?;
+    if state.session_ended.load(Ordering::SeqCst) {
+        let _ = signal::kill(Pid::from_raw(-(child_pid as i32)), Signal::SIGKILL);
+        return Err(NonoError::SandboxInit(
+            "the nono session has ended".to_string(),
+        ));
+    }
     map.retain(|pid, child| pgroup_may_be_reachable(*pid, child.start_usec));
     map.insert(
         child_pid,
@@ -2820,6 +2836,8 @@ fn track_child_with_origin(
             requester_pgid,
             requester_identity,
             requester_sid,
+            abandoned: false,
+            stop_signalled: false,
         },
     );
     drop(map);
@@ -2961,6 +2979,7 @@ fn signal_children_in_pgroup_for_state(
     }
 
     let signalled: Vec<u32> = matched.into_iter().collect();
+    note_stop_signal(state, &signalled, sig);
     for &pid in &signalled {
         let _ = signal::kill(Pid::from_raw(-(pid as i32)), sig);
     }
@@ -3016,11 +3035,137 @@ fn signal_all_children_for_state(state: &ToolSandboxState, sig: Signal) {
             .map(|(&pid, child)| (pid, child.start_usec))
             .collect()
     };
+    let pids: Vec<u32> = tracked.iter().map(|&(pid, _)| pid).collect();
+    note_stop_signal(state, &pids, sig);
     for (pid, start_usec) in tracked {
         if !pgroup_may_be_reachable(pid, start_usec) {
             continue;
         }
         let _ = signal::kill(Pid::from_raw(-(pid as i32)), sig);
+    }
+}
+
+const REQUESTER_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+const SESSION_END_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+const SESSION_END_KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Remember that a termination signal reaches these children.
+fn note_stop_signal(state: &ToolSandboxState, pids: &[u32], sig: Signal) {
+    if !matches!(
+        sig,
+        Signal::SIGINT | Signal::SIGTERM | Signal::SIGHUP | Signal::SIGQUIT
+    ) {
+        return;
+    }
+    if let Ok(mut map) = state.active_children.lock() {
+        for pid in pids {
+            if let Some(child) = map.get_mut(pid) {
+                child.stop_signalled = true;
+            }
+        }
+    }
+}
+
+/// Ask a child's process group to stop. `SIGCONT` lets a suspended child act
+/// on the signal.
+fn terminate_mediated_group(pid: u32, start_usec: u64) {
+    if pgroup_may_be_reachable(pid, start_usec) {
+        let group = Pid::from_raw(-(pid as i32));
+        let _ = signal::kill(group, Signal::SIGTERM);
+        let _ = signal::kill(group, Signal::SIGCONT);
+    }
+}
+
+/// Stop the children whose shim is gone. A shim outlives its child, so a
+/// missing one was killed, and its own session keeps the child out of reach of
+/// that signal. The second pass gives a relayed Ctrl-C time to arrive first.
+fn stop_abandoned_children(state: &ToolSandboxState) {
+    let mut abandoned = Vec::new();
+    {
+        let Ok(mut map) = state.active_children.lock() else {
+            return;
+        };
+        for (&pid, child) in map.iter_mut() {
+            if child.stop_signalled || requester_is_live(child) {
+                continue;
+            }
+            if child.abandoned {
+                child.stop_signalled = true;
+                abandoned.push((pid, child.start_usec));
+            }
+            child.abandoned = true;
+        }
+    }
+    for (pid, start_usec) in abandoned {
+        debug!("command-mediation: stopping child {pid}, its requester is gone");
+        terminate_mediated_group(pid, start_usec);
+    }
+}
+
+fn start_requester_watch_thread(state: &Arc<ToolSandboxState>) {
+    let state = Arc::downgrade(state);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(REQUESTER_WATCH_INTERVAL);
+            let Some(state) = state.upgrade() else {
+                break;
+            };
+            stop_abandoned_children(&state);
+        }
+    });
+}
+
+/// Stop every child that is still tracked when the session ends. Its proxy and
+/// credentials end with nono. A daemon is not tracked: its launcher has exited.
+pub(crate) fn stop_children_at_session_end() {
+    if let Some(state) = active_tool_sandbox_state() {
+        stop_all_children_for_state(&state, SESSION_END_GRACE);
+    }
+}
+
+fn stop_all_children_for_state(state: &ToolSandboxState, grace: std::time::Duration) {
+    let children: Vec<(u32, u64, bool)> = {
+        let Ok(mut map) = state.active_children.lock() else {
+            return;
+        };
+        state.session_ended.store(true, Ordering::SeqCst);
+        map.iter_mut()
+            .map(|(&pid, child)| {
+                let signalled = std::mem::replace(&mut child.stop_signalled, true);
+                (pid, child.start_usec, signalled)
+            })
+            .collect()
+    };
+    for &(pid, start_usec, signalled) in &children {
+        if !signalled {
+            terminate_mediated_group(pid, start_usec);
+        }
+    }
+    if wait_for_children_to_stop(&children, grace) {
+        return;
+    }
+    for &(pid, start_usec, _) in &children {
+        if pgroup_may_be_reachable(pid, start_usec) {
+            warn!("command-mediation: killing child {pid}, it did not stop at the session end");
+            let _ = signal::kill(Pid::from_raw(-(pid as i32)), Signal::SIGKILL);
+        }
+    }
+    wait_for_children_to_stop(&children, SESSION_END_KILL_WAIT);
+}
+
+fn wait_for_children_to_stop(children: &[(u32, u64, bool)], timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if !children
+            .iter()
+            .any(|&(pid, start_usec, _)| pgroup_may_be_reachable(pid, start_usec))
+        {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
@@ -5908,6 +6053,7 @@ mod tests {
             scoped_proxy_env_vars: BTreeMap::new(),
             reserved_proxy_ports: BTreeSet::new(),
             active_children: Mutex::new(HashMap::new()),
+            session_ended: AtomicBool::new(false),
             mediated_pids: crate::sandbox_log::MediatedPids::default(),
             lineage: LineageMarker::Disabled,
             session_lineage: SessionLineage::default(),
@@ -8721,7 +8867,7 @@ mod tests {
     }
 
     fn spawn_setsid_sleep() -> std::process::Child {
-        let mut command = std::process::Command::new("sleep");
+        let mut command = std::process::Command::new("/bin/sleep");
         command.arg("20");
         install_session_lineage(&mut command);
         command.spawn().expect("spawn sleep")
@@ -8803,6 +8949,88 @@ mod tests {
                 "expected the dead-requester child to be SIGTERM'd via the snapshot pgid, got {other:?}"
             ),
         }
+    }
+
+    /// A session leader in the place of a mediated child, tracked for `requester`.
+    fn tracked_child(
+        state: &ToolSandboxState,
+        script: &str,
+        requester: u32,
+    ) -> std::process::Child {
+        use std::io::BufRead;
+
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdout(std::process::Stdio::piped());
+        install_session_lineage(&mut command);
+        let mut child = command.spawn().expect("spawn child");
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut ready)
+            .expect("ready line");
+        track_child(state, child.id(), "tool", &Caller::Session, requester).expect("track");
+        child
+    }
+
+    fn stop_signal_of(child: &mut std::process::Child) -> Option<i32> {
+        use std::os::unix::process::ExitStatusExt;
+
+        assert!(
+            wait_until(|| child.try_wait().expect("try_wait").is_some()),
+            "the child must stop"
+        );
+        child.wait().expect("wait").signal()
+    }
+
+    #[test]
+    fn a_child_stops_when_its_shim_was_killed() {
+        let state = test_state();
+        let mut shim = spawn_setsid_sleep();
+        let mut orphan = tracked_child(&state, "echo ready; exec /bin/sleep 30", shim.id());
+        let mut signalled = tracked_child(&state, "echo ready; exec /bin/sleep 30", shim.id());
+        let mut served =
+            tracked_child(&state, "echo ready; exec /bin/sleep 30", std::process::id());
+        note_stop_signal(&state, &[signalled.id()], Signal::SIGINT);
+
+        stop_abandoned_children(&state);
+        shim.kill().expect("kill shim");
+        shim.wait().expect("reap shim");
+        stop_abandoned_children(&state);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            orphan.try_wait().expect("try_wait").is_none(),
+            "the first pass only marks the child"
+        );
+        stop_abandoned_children(&state);
+
+        assert_eq!(stop_signal_of(&mut orphan), Some(libc::SIGTERM));
+        for child in [&mut signalled, &mut served] {
+            assert!(child.try_wait().expect("try_wait").is_none());
+            child.kill().expect("kill");
+            child.wait().expect("reap");
+        }
+    }
+
+    #[test]
+    fn the_session_end_stops_every_child_and_refuses_new_ones() {
+        let state = test_state();
+        let own_pid = std::process::id();
+        let mut polite = tracked_child(&state, "echo ready; exec /bin/sleep 30", own_pid);
+        let mut stubborn = tracked_child(
+            &state,
+            "trap '' TERM; echo ready; while :; do /bin/sleep 1; done",
+            own_pid,
+        );
+
+        stop_all_children_for_state(&state, Duration::from_millis(500));
+
+        assert_eq!(stop_signal_of(&mut polite), Some(libc::SIGTERM));
+        assert_eq!(stop_signal_of(&mut stubborn), Some(libc::SIGKILL));
+
+        let mut late = spawn_setsid_sleep();
+        assert!(track_child(&state, late.id(), "tool", &Caller::Session, own_pid).is_err());
+        assert_eq!(stop_signal_of(&mut late), Some(libc::SIGKILL));
     }
 
     #[test]
