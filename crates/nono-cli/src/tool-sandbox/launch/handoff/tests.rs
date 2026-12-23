@@ -16,6 +16,7 @@ fn spec() -> ToolSandboxChildLaunchSpec {
 }
 
 const CHILD_TEST: &str = "tool_sandbox::launch::handoff::tests::handoff_child";
+const STRAY_FD_ENV: &str = "HANDOFF_TEST_STRAY_FD";
 
 #[test]
 fn handoff_child() {
@@ -27,6 +28,17 @@ fn handoff_child() {
         .parse()
         .expect("descriptor number");
     let result = receive_launch_spec();
+    if let Ok(stray) = std::env::var(STRAY_FD_ENV) {
+        let stray: RawFd = stray.parse().expect("stray descriptor number");
+        // SAFETY: F_GETFD reads the descriptor flags without changing them.
+        let flags = unsafe { libc::fcntl(stray, libc::F_GETFD) };
+        assert_ne!(flags, -1, "the launcher must inherit the stray descriptor");
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "the tool must not inherit descriptors of a concurrent request"
+        );
+    }
     // SAFETY: F_GETFD validates the descriptor without changing it.
     assert_eq!(
         unsafe { libc::fcntl(fd, libc::F_GETFD) },
@@ -58,6 +70,51 @@ fn hands_off_permissions_once_without_exposing_the_channel_to_the_tool() {
     assert!(
         output.status.success(),
         "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn the_supervisor_may_drop_the_launcher_right_after_the_spawn() {
+    for _ in 0..20 {
+        let mut launcher = prepare_launcher_command(&spec()).expect("launcher");
+        launcher
+            .args(["--exact", CHILD_TEST, "--nocapture"])
+            .env("HANDOFF_TEST_EXPECT", "success")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = launcher.spawn().expect("handoff");
+        drop(launcher);
+        let output = child.wait_with_output().expect("child");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn descriptors_leaked_by_a_concurrent_request_do_not_reach_the_tool() {
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` is a valid two-element buffer for pipe(2).
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+    // SAFETY: pipe(2) returned two fresh descriptors.
+    let (_read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+
+    let mut launcher = prepare_launcher_command(&spec()).expect("launcher");
+    launcher
+        .args(["--exact", CHILD_TEST, "--nocapture"])
+        .env("HANDOFF_TEST_EXPECT", "success")
+        .env(STRAY_FD_ENV, write.as_raw_fd().to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = launcher.spawn().expect("handoff");
+    let output = child.wait_with_output().expect("child");
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 }

@@ -82,7 +82,13 @@ impl LauncherCommand {
             self.parent.write_all(&challenge)?;
             self.parent
                 .write_all(&(self.payload.len() as u32).to_be_bytes())?;
-            self.parent.write_all(&self.payload)
+            self.parent.write_all(&self.payload)?;
+            // The launcher checks this endpoint again after it reads the payload.
+            // Wait until it closes its end, because the caller may drop ours.
+            match self.parent.read(&mut [0u8; 1])? {
+                0 => Ok(()),
+                _ => Err(std::io::Error::other("unexpected data from the launcher")),
+            }
         })();
         if let Err(error) = result {
             let _ = child.kill();
@@ -109,7 +115,36 @@ impl DerefMut for LauncherCommand {
     }
 }
 
+/// Mark every inherited descriptor except stdio close-on-exec.
+///
+/// macOS cannot create a descriptor close-on-exec atomically: not with
+/// `recvmsg`, `pipe`, `accept` or `socketpair`. A launcher forked by another
+/// supervisor thread in that window inherits the descriptor. Without this, the
+/// tool would keep the pipe of a concurrent request open, so its reader never
+/// sees EOF.
+fn mark_inherited_descriptors_cloexec() -> Result<()> {
+    let pid = i32::try_from(std::process::id())
+        .map_err(|_| handoff_error("launcher pid out of range"))?;
+    for entry in crate::session_auth::descriptors(pid)? {
+        let fd = entry.proc_fd;
+        if fd <= libc::STDERR_FILENO {
+            continue;
+        }
+        // SAFETY: F_SETFD only changes the flags of a descriptor of this process.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(handoff_error(format!(
+                    "cannot protect inherited descriptor {fd}: {error}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn receive_launch_spec() -> Result<ToolSandboxChildLaunchSpec> {
+    mark_inherited_descriptors_cloexec()?;
     if std::env::var_os(TOOL_SANDBOX_LAUNCH_SPEC_ENV).is_some() {
         return Err(handoff_error(
             "file-based launch specifications are not accepted",
