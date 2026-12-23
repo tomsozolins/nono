@@ -1898,7 +1898,7 @@
         },
         "session_choices": {
           "type": "boolean",
-          "description": "Terminal only. Offer \"always (this session)\" answers for network, unix socket and endpoint prompts. Default true. With false, every prompt asks a one-shot [y/N]. Applies to the prompts this backend answers: set it on the backends of security.approval_backends, network.approval_backends and command_policies.approval_backends to cover all prompts."
+          "description": "Terminal only. Offer \"always (this session)\" answers for network, unix socket and endpoint prompts. Default false: every prompt asks a one-shot [y/N]. Applies only to the prompts this backend answers."
         },
         "mode": {
           "type": "string",

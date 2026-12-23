@@ -2,7 +2,9 @@ use crate::command_policy::{
     ApprovalBackendConfig, ApprovalBackendType, ApprovalChainMode, CommandPoliciesConfig,
     WebhookTarget, parse_webhook_target,
 };
-use crate::terminal_approval::{TERMINAL_APPROVAL_TIMEOUT, TerminalApproval};
+use crate::terminal_approval::{
+    DEFAULT_SESSION_CHOICES, TERMINAL_APPROVAL_TIMEOUT, TerminalApproval,
+};
 use nono::{ApprovalBackend, ApprovalDecision, ApprovalRequest, NonoError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -274,7 +276,9 @@ fn build_approval_backend(
     let backend: Arc<dyn ApprovalBackend> = match backend_config.backend_type {
         ApprovalBackendType::Terminal => Arc::new(NamedTerminalApproval {
             name: name.to_string(),
-            session_choices: backend_config.session_choices.unwrap_or(true),
+            session_choices: backend_config
+                .session_choices
+                .unwrap_or(DEFAULT_SESSION_CHOICES),
             timeout: backend_config
                 .timeout_secs
                 .map(Duration::from_secs)

@@ -22,6 +22,8 @@ macro_rules! prompt_line {
 /// Bound the complete attempt, including waiting for another prompt and the
 /// anti-type-ahead delay, before the proxy's timeout-plus-grace backstop.
 pub(crate) const TERMINAL_APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
+/// Session-wide answers are opt-in: a terminal backend sets `session_choices`.
+pub(crate) const DEFAULT_SESSION_CHOICES: bool = false;
 static APPROVAL_PROMPT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Interactive terminal approval backend.
@@ -34,7 +36,12 @@ pub struct TerminalApproval;
 
 impl ApprovalBackend for TerminalApproval {
     fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision> {
-        self.request_approval_with_timeout(request, TERMINAL_APPROVAL_TIMEOUT, None, true)
+        self.request_approval_with_timeout(
+            request,
+            TERMINAL_APPROVAL_TIMEOUT,
+            None,
+            DEFAULT_SESSION_CHOICES,
+        )
     }
 
     fn request_approval_with_deadline(
@@ -42,7 +49,12 @@ impl ApprovalBackend for TerminalApproval {
         request: &ApprovalRequest,
         deadline: Instant,
     ) -> Result<ApprovalDecision> {
-        self.request_approval_with_timeout(request, TERMINAL_APPROVAL_TIMEOUT, Some(deadline), true)
+        self.request_approval_with_timeout(
+            request,
+            TERMINAL_APPROVAL_TIMEOUT,
+            Some(deadline),
+            DEFAULT_SESSION_CHOICES,
+        )
     }
 
     fn backend_name(&self) -> &str {
@@ -213,10 +225,10 @@ impl TerminalApproval {
         }
         prompt_line!("[nono]");
 
-        // Network, unix socket, and endpoint prompts offer session-scoped
-        // choices so an "always" answer suppresses re-prompting for the rest
-        // of the session (for endpoints, within the rule scope shown). Every
-        // other request type keeps the one-shot [y/N] prompt.
+        // With `session_choices`, network, unix socket, and endpoint prompts
+        // offer session-scoped answers, so an "always" answer suppresses
+        // re-prompting for the rest of the session (for endpoints, within the
+        // rule scope shown). Every other prompt is a one-shot [y/N].
         let is_network = session_choices
             && matches!(
                 request,
@@ -522,7 +534,6 @@ mod tests {
 
     use super::*;
     use nono::{AccessMode, ApprovalRequest};
-    use std::io::IsTerminal;
 
     /// Serializes tests that reach `TerminalApproval::prompt`: they share the
     /// process-wide `APPROVAL_PROMPT_LOCK`, and one test asserts it is free.
@@ -683,7 +694,7 @@ mod tests {
     // ── backend name ─────────────────────────────────────────────────────────
 
     #[test]
-    fn prompts_without_session_choices_ask_yes_or_no() {
+    fn prompts_ask_yes_or_no_by_default() {
         let _serial = prompt_test_guard();
         for request in [network_request(), unix_socket_request(), endpoint_request()] {
             for (input, granted) in [
@@ -696,7 +707,7 @@ mod tests {
                 let decision = TerminalApproval::prompt(
                     &request,
                     Instant::now() + Duration::from_secs(5),
-                    false,
+                    DEFAULT_SESSION_CHOICES,
                     |prompt, _| {
                         assert!(prompt.contains("[y/N]"));
                         Ok(Some(input.to_string()))
@@ -894,7 +905,7 @@ mod tests {
     #[test]
     fn non_tty_auto_denies_capability_request() {
         let _serial = prompt_test_guard();
-        if std::io::stderr().is_terminal() {
+        if crate::terminal_prompt::consent_prompt_available() {
             return;
         }
         let backend = TerminalApproval;
@@ -910,7 +921,7 @@ mod tests {
     #[test]
     fn non_tty_auto_denies_network_request() {
         let _serial = prompt_test_guard();
-        if std::io::stderr().is_terminal() {
+        if crate::terminal_prompt::consent_prompt_available() {
             return;
         }
         let backend = TerminalApproval;
@@ -923,7 +934,7 @@ mod tests {
     #[test]
     fn non_tty_auto_denies_command_request() {
         let _serial = prompt_test_guard();
-        if std::io::stderr().is_terminal() {
+        if crate::terminal_prompt::consent_prompt_available() {
             return;
         }
         let backend = TerminalApproval;
@@ -936,7 +947,7 @@ mod tests {
     #[test]
     fn non_tty_auto_denies_endpoint_request() {
         let _serial = prompt_test_guard();
-        if std::io::stderr().is_terminal() {
+        if crate::terminal_prompt::consent_prompt_available() {
             return;
         }
         let backend = TerminalApproval;
@@ -949,7 +960,7 @@ mod tests {
     #[test]
     fn non_tty_auto_denies_unix_socket_request() {
         let _serial = prompt_test_guard();
-        if std::io::stderr().is_terminal() {
+        if crate::terminal_prompt::consent_prompt_available() {
             return;
         }
         assert!(
@@ -1037,7 +1048,7 @@ mod tests {
     #[test]
     fn non_tty_denial_carries_reason() {
         let _serial = prompt_test_guard();
-        if std::io::stderr().is_terminal() {
+        if crate::terminal_prompt::consent_prompt_available() {
             return;
         }
         let backend = TerminalApproval;
