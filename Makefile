@@ -12,6 +12,9 @@
 # caller can still override this (for example, RUST_BACKTRACE=full make test).
 RUST_BACKTRACE ?= 1
 
+# The CLI reads this variable, so a value from the shell breaks its tests.
+unexport NONO_LOG_FILE
+
 # Default target
 all: build
 

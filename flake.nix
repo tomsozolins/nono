@@ -130,6 +130,8 @@
           # The Nix SDK has no python3, so Apple's /usr/bin/python3 fails with it.
           # SDKROOT still selects the SDK for the compiler.
           unset DEVELOPER_DIR
+          # Drops the unused Nix libiconv, which the strict sandboxes in the tests block.
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-Wl,-dead_strip_dylibs"
         '';
       };
     });
