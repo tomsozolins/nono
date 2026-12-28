@@ -84,7 +84,7 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 
 # SPIFFE Workload API client. Aliased to avoid colliding with any future `spiffe`
 # naming in the workspace.
-spiffe-workload = { package = "spiffe", version = "0.16", features = ["jwt-source"] }
+spiffe-workload = { package = "spiffe", version = "0.20", features = ["jwt-source"] }
 
 [dev-dependencies]
 tempfile.workspace = true

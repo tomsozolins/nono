@@ -96,7 +96,7 @@ tempfile.workspace = true
 vt100 = "0.18.1"
 vte = "0.15"
 shlex = "2"
-jsonc-parser = { version = "0.34", features = ["serde"] }
+jsonc-parser = { version = "0.35", features = ["serde"] }
 zstd = "0.14"
 aho-corasick = "1"
 
@@ -118,7 +118,7 @@ x509-parser = "0.18"
 # dev-dependency, so publishing nono-cli does not require this crate on
 # crates.io.
 nono-test-support = { path = "../nono-test-support" }
-jsonschema = "0.66"
+jsonschema = "0.68"
 proptest = "1"
 
 [lints]
