@@ -23,6 +23,10 @@
 
       nativeBuildInputs = [ pkgs.pkg-config ];
 
+      # nono runs its own binary inside its sandboxes, which can block the
+      # shared libraries of nixpkgs. Build AWS-LC and zstd in instead.
+      dontCargoUseSystemLibs = true;
+
       # Tests require /bin/pwd, /usr/bin/env, git, /var/folders, network, etc.
       # and fail in the Nix sandbox. The project's own CI covers testing.
       doCheck = false;

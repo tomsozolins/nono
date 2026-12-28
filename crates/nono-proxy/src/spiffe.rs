@@ -95,20 +95,14 @@ impl SpiffeJwtSource {
 
     /// Returns `(token, spiffe_id)` for the requested audience.
     pub async fn fetch_token(&self, audience: &[String]) -> Result<(Zeroizing<String>, String)> {
-        let svid = self
-            .inner
-            .fetch_jwt_svid_with_id(audience.iter().map(String::as_str), self.svid_hint.as_ref())
-            .await
-            .map_err(|e| ProxyError::Credential(format!("SPIFFE JWT-SVID fetch failed: {e}")))?;
+        let svid = match &self.svid_hint {
+            Some(id) => self.inner.fetch_jwt_svid_for(audience, id).await,
+            None => self.inner.fetch_jwt_svid(audience).await,
+        }
+        .map_err(|e| ProxyError::Credential(format!("SPIFFE JWT-SVID fetch failed: {e}")))?;
 
-        let now_ts = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-            Err(e) => i64::try_from(e.duration().as_secs())
-                .map(|s| -s)
-                .unwrap_or(i64::MIN),
-        };
-        let exp_ts = svid.expiry().unix_timestamp();
-        let remaining = exp_ts - now_ts;
+        let now_ts = unix_seconds(std::time::SystemTime::now());
+        let remaining = unix_seconds(svid.expiry()).saturating_sub(now_ts);
 
         if remaining <= 0 {
             return Err(ProxyError::Credential(format!(
@@ -133,6 +127,16 @@ impl SpiffeJwtSource {
             registry.register(name, svid.token());
         }
         Ok((Zeroizing::new(svid.token().to_string()), spiffe_id))
+    }
+}
+
+/// Seconds since the Unix epoch, negative before it.
+fn unix_seconds(time: std::time::SystemTime) -> i64 {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => i64::try_from(e.duration().as_secs())
+            .map(|s| -s)
+            .unwrap_or(i64::MIN),
     }
 }
 
@@ -197,7 +201,16 @@ pub fn delegation_from_jwt(token: &str) -> Option<nono::undo::SpiffeDelegationCo
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::unix_seconds;
     use spiffe_workload::JwtSource;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn unix_seconds_covers_both_sides_of_the_epoch() {
+        assert_eq!(unix_seconds(UNIX_EPOCH), 0);
+        assert_eq!(unix_seconds(UNIX_EPOCH + Duration::from_secs(90)), 90);
+        assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_secs(90)), -90);
+    }
 
     #[tokio::test]
     async fn test_jwt_source_fails_closed_on_missing_socket() {
