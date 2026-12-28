@@ -14,6 +14,10 @@
     allSystems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
     forAllSystems = f: nixpkgs.lib.genAttrs allSystems f;
 
+    # Drops the unused Nix libiconv on macOS, because strict sandboxes block it
+    # and nono runs its own binary inside them.
+    darwinRustflags = "-C link-arg=-Wl,-dead_strip_dylibs";
+
     nonoFor = system: let pkgs = nixpkgs.legacyPackages.${system}; in pkgs.rustPlatform.buildRustPackage {
       pname = "nono";
       inherit version;
@@ -26,6 +30,8 @@
       # nono runs its own binary inside its sandboxes, which can block the
       # shared libraries of nixpkgs. Build AWS-LC and zstd in instead.
       dontCargoUseSystemLibs = true;
+
+      env.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS = darwinRustflags;
 
       # Tests require /bin/pwd, /usr/bin/env, git, /var/folders, network, etc.
       # and fail in the Nix sandbox. The project's own CI covers testing.
@@ -130,6 +136,7 @@
           # The Nix SDK has no python3, so Apple's /usr/bin/python3 fails with it.
           # SDKROOT still selects the SDK for the compiler.
           unset DEVELOPER_DIR
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${darwinRustflags}"
         '';
       };
     });
