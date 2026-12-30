@@ -31,6 +31,12 @@ pub const TERMINAL_QUERY_REPLY_TIMEOUT: Duration = Duration::from_millis(30);
 /// Sleep before retrying a session connection that failed with `SessionGone`.
 pub const ATTACH_RETRY_DELAY: Duration = Duration::from_millis(150);
 
+// open_url_runtime, tool_sandbox::url_shim
+
+/// Maximum time a sandboxed helper waits for the supervisor to open a URL.
+/// The supervisor answers only after the browser opener exits, which can be slow.
+pub const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+
 // startup_runtime
 
 /// Maximum time to wait for a detached session to create its session file

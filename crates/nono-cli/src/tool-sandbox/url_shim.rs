@@ -53,7 +53,7 @@ pub(crate) fn run_url_open_shim(socket_path: &Path) -> Result<()> {
         ))
     })?;
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
+        .set_read_timeout(Some(crate::timeouts::BROWSER_OPEN_TIMEOUT))
         .map_err(|err| {
             NonoError::SandboxInit(format!(
                 "command-mediation URL-open shim set_read_timeout: {err}"

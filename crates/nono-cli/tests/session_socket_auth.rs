@@ -44,6 +44,11 @@ fn strict_supported() -> bool {
     true
 }
 
+// The first run of each new binary or script can take seconds on macOS, and
+// the debug nono is large.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+const CAPTURE_TIMEOUT_SECS: u64 = 240;
+
 struct StopSession(PathBuf);
 
 impl Drop for StopSession {
@@ -53,7 +58,7 @@ impl Drop for StopSession {
 }
 
 fn wait_for(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
     while !path.exists() {
         assert!(
             Instant::now() < deadline,
@@ -322,7 +327,7 @@ printf session-test-token
         .set_nonblocking(true)
         .expect("nonblocking upstream");
     let upstream_thread = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(40);
+        let deadline = Instant::now() + Duration::from_secs(CAPTURE_TIMEOUT_SECS);
         let mut connection = loop {
             match upstream.accept() {
                 Ok((connection, _)) => break connection,
@@ -374,7 +379,7 @@ printf session-test-token
             },
             "credential_capture": {"capture_test": {
                 "command": [helper, shared],
-                "timeout_secs": 40,
+                "timeout_secs": CAPTURE_TIMEOUT_SECS,
                 "cache_ttl_secs": 0,
                 "interaction": {"open_urls": {"allow_origins": ["https://google.com"]}}
             }}
@@ -392,8 +397,8 @@ printf session-test-token
                     .env("TMPDIR", "/tmp")
                     .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                     .exec(Argv::new("/bin/sh").arg("-c").arg(
-                        r#"exec /usr/bin/curl --max-time 40 -sSf -H "Authorization: Bearer $CAPTURE_TEST_TOKEN" "$CAPTURE_TEST_BASE_URL/probe""#,
-                    ))
+                        r#"exec /usr/bin/curl --max-time "$1" -sSf -H "Authorization: Bearer $CAPTURE_TEST_TOKEN" "$CAPTURE_TEST_BASE_URL/probe""#,
+                    ).arg("capture").arg(CAPTURE_TIMEOUT_SECS.to_string()))
                     .assert_success("capture helper can use its own browser listener")
                     .assert_stdout_contains("ok")
         })
