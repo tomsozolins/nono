@@ -21,8 +21,12 @@ fn run_open_url_helper_inner(url: &str) -> Result<()> {
         )
     })?;
 
-    let mut socket = SupervisorSocket::connect(Path::new(&socket_path))?;
-    socket.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    request_url_open(Path::new(&socket_path), url)
+}
+
+fn request_url_open(socket_path: &Path, url: &str) -> Result<()> {
+    let mut socket = SupervisorSocket::connect(socket_path)?;
+    socket.set_read_timeout(Some(crate::timeouts::BROWSER_OPEN_TIMEOUT))?;
 
     let request = UrlOpenRequest {
         request_id: format!("url-{}", std::process::id()),
@@ -137,6 +141,81 @@ mod tests {
             SupervisorResponse::UrlOpened { success, .. } => assert!(success),
             other => panic!("Expected UrlOpened, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_open_url_helper_waits_for_a_slow_browser_opener() {
+        let dir = socket_test_dir();
+        if !can_use_unix_sockets(dir.path()) {
+            eprintln!("Skipping: Unix socket connect() blocked by sandbox");
+            return;
+        }
+
+        let sock_path = dir.path().join("slow.sock");
+        let listener = SupervisorListener::bind(&sock_path).expect("bind listener");
+        let helper =
+            std::thread::spawn(move || request_url_open(&sock_path, "https://example.com/oauth"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut supervisor = loop {
+            if let Some(socket) = listener.accept().expect("accept") {
+                break socket;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "helper did not connect"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        supervisor.recv_message().expect("request");
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        supervisor
+            .send_response(&SupervisorResponse::UrlOpened {
+                request_id: "slow".to_string(),
+                success: true,
+                error: None,
+            })
+            .expect("send response");
+
+        helper
+            .join()
+            .expect("helper thread")
+            .expect("a slow opener is not a failure");
+    }
+
+    #[test]
+    fn test_open_url_helper_fails_when_the_supervisor_disconnects() {
+        let dir = socket_test_dir();
+        if !can_use_unix_sockets(dir.path()) {
+            eprintln!("Skipping: Unix socket connect() blocked by sandbox");
+            return;
+        }
+
+        let sock_path = dir.path().join("gone.sock");
+        let listener = SupervisorListener::bind(&sock_path).expect("bind listener");
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(request_url_open(&sock_path, "https://example.com/oauth"));
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut supervisor = loop {
+            if let Some(socket) = listener.accept().expect("accept") {
+                break socket;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "helper did not connect"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        supervisor.recv_message().expect("request");
+        drop(supervisor);
+
+        result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("helper must not wait for the full timeout")
+            .expect_err("a lost supervisor is a failure");
     }
 
     /// Tests that a supervisor denial is correctly communicated back through IPC.
